@@ -4,7 +4,7 @@ Status: agreed design, not built yet. Date: 2026-12-15.
 
 ## Why
 
-Most of my work happens in Claude Code sessions. Every Friday I owe my manager a weekly report, and twice a year I have to fill in OKRs and a mid-year review. Right now I rebuild all of that from memory.
+Most of my work happens in Claude Code sessions. Every Friday I owe my manager a weekly report. Every month I fill in my OKRs, and once a year there's a mid-year review. Right now I rebuild all of that from memory.
 
 This plugin reads my local Claude Code transcripts, drafts a daily log I review and commit, and builds the weekly report from those reviewed logs. The committed history is the raw material for OKRs and the mid-year review later.
 
