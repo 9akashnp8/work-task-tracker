@@ -4,19 +4,25 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Only one module knows the session format. It returns plain records (time, cwd, branch, role, text, files edited), and everything else works from those records
-- [ ] Only sessions whose `cwd` matches an `include` glob appear. The sink repo and turns that only ran a `/worklog:` command are skipped
-- [ ] Subagent messages, tool output and thinking are left out
-- [ ] Day boundaries follow `--tz`. A session that crosses midnight contributes to both days
-- [ ] Prompts are cut to about 500 characters and replies to about 800
-- [ ] Projects are named by git repo folder, with aliases from `--aliases` applied
-- [ ] A day with no matching work prints an empty digest and exits 0. A line that can't be read is skipped, not fatal
-- [ ] Each line gets its project from its own `cwd`, because `cwd` can change inside a session. A git worktree counts as its main repo
-- [ ] Reads only `user` and `assistant` lines from top-level session files. `api-request-blob` and the other line types are ignored, and so are API error messages
-- [ ] Files last modified before the requested day are skipped without being opened. The user's machine has 474 sessions
-- [ ] Slash commands read as `/name args`. `isMeta` lines, compact summaries, `<task-notification>`, `<local-command-stdout>` and `[Request interrupted` aren't prompts. `<system-reminder>` blocks are stripped from prompts
-- [ ] A day that has a turn's reply but not its prompt (the midnight fixture on the 16th) still shows the reply, marked as continuing from the day before
-- [ ] Paths are compared the Windows way when the transcripts hold Windows paths: case-insensitive, `\` and `/` both accepted
-- [ ] Unit tests (standard library `unittest`) run against the ticket 01 fixtures and cover each point above
+- [x] Only one module knows the session format. It returns plain records (time, cwd, branch, role, text, files edited), and everything else works from those records
+- [x] Only sessions whose `cwd` matches an `include` glob appear. The sink repo and turns that only ran a `/worklog:` command are skipped
+- [x] Subagent messages, tool output and thinking are left out
+- [x] Day boundaries follow `--tz`. A session that crosses midnight contributes to both days
+- [x] Prompts are cut to about 500 characters and replies to about 800
+- [x] Projects are named by git repo folder, with aliases from `--aliases` applied
+- [x] A day with no matching work prints an empty digest and exits 0. A line that can't be read is skipped, not fatal
+- [x] Each line gets its project from its own `cwd`, because `cwd` can change inside a session. A git worktree counts as its main repo
+- [x] Reads only `user` and `assistant` lines from top-level session files. `api-request-blob` and the other line types are ignored, and so are API error messages
+- [x] Files last modified before the requested day are skipped without being opened. The user's machine has 474 sessions
+- [x] Slash commands read as `/name args`. `isMeta` lines, compact summaries, `<task-notification>`, `<local-command-stdout>` and `[Request interrupted` aren't prompts. `<system-reminder>` blocks are stripped from prompts
+- [x] A day that has a turn's reply but not its prompt (the midnight fixture on the 16th) still shows the reply, marked as continuing from the day before
+- [x] Paths are compared the Windows way when the transcripts hold Windows paths: case-insensitive, `\` and `/` both accepted
+- [x] Unit tests (standard library `unittest`) run against the ticket 01 fixtures and cover each point above
+
+## Notes from building it
+
+- Tested at two seams agreed with the user: the session reader against the fixtures plus synthetic lines, and the `worklog-digest` command against fixtures and temporary git repos (worktree, aliases, Windows paths).
+- Ran it on this cloud session's own transcript for 2026-12-15 and 2026-12-16. Prompts and final replies came out right. `/autocompact` and agent notifications were left out, and the turns before and after midnight landed on the right days.
+- `--emails` isn't accepted yet. Ticket 06 adds it with the git commits.

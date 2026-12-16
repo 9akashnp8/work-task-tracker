@@ -1,6 +1,6 @@
 """Commands that write to the sink repo, commit and push.
 
-Exit codes (see ExitCode):
+Exit codes (see worklog.errors.ExitCode):
   0  written, committed and pushed
   1  git refused the commit; the file and the index are as they were
   2  bad input: sink is not a git repo root, empty text, unknown timezone
@@ -12,25 +12,13 @@ import argparse
 import os
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
-from enum import IntEnum
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from worklog import open_items
-
-
-class ExitCode(IntEnum):
-    OK = 0
-    COMMIT_REFUSED = 1
-    BAD_INPUT = 2
-    NOT_PUSHED = 3
-    UNEXPECTED = 4
-
-
-class UsageError(Exception):
-    pass
+from worklog.clock import iso_week, today
+from worklog.errors import ExitCode, UsageError
 
 
 # Never wait on a credential prompt: the caller is usually Claude's Bash tool.
@@ -45,40 +33,6 @@ def git(sink, *args):
         capture_output=True,
         text=True,
     )
-
-
-def resolve_tz(tz_name):
-    if tz_name in ("", "local"):
-        return None
-    try:
-        return ZoneInfo(tz_name)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise UsageError(f"unknown timezone: {tz_name}")
-
-
-def now_utc():
-    """The current time. WORKLOG_NOW (ISO 8601 with an offset) overrides the clock, for tests."""
-    override = os.environ.get("WORKLOG_NOW")
-    if not override:
-        return datetime.now(timezone.utc)
-    try:
-        moment = datetime.fromisoformat(override)
-    except ValueError:
-        moment = None
-    if moment is None or moment.tzinfo is None:
-        raise UsageError(f"WORKLOG_NOW must be ISO 8601 with an offset, got: {override}")
-    return moment
-
-
-def today(tz_name):
-    """Today's date in tz_name ('local' for this machine's timezone)."""
-    return now_utc().astimezone(resolve_tz(tz_name)).date()
-
-
-def iso_week(day):
-    """The ISO week holding `day`, as YYYY-Www. The year is the ISO year, so 2027-01-01 is 2026-W53."""
-    year, week, _ = day.isocalendar()
-    return f"{year}-W{week:02d}"
 
 
 def require_sink_root(sink_arg):

@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Print the day's work digest from Claude Code sessions. See `worklog-digest --help`."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from worklog.digest import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

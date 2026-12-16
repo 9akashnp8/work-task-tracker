@@ -113,10 +113,39 @@ Weeks use ISO week numbers. The plugin commits and pushes to this repo. If the p
 Nothing runs in the background and there are no hooks. A `SessionEnd` hook would only get a share of a 1.5-second time limit anyway. `/worklog:daily-log` reads sessions at the moment I run it, which also makes backfill free for any day still on disk.
 
 ```
-worklog-digest --date 2026-12-15 --sink PATH --include GLOBS --emails EMAILS [--tz TZ] [--aliases ALIASES]
+worklog-digest --include GLOBS [--date 2026-12-15] [--sink PATH] [--tz TZ] [--aliases ALIASES] [--projects-dir DIR]
 ```
 
-It prints a Markdown digest to stdout, one section per project. Exit code 0 with an empty digest means no work was found for that day.
+`--date` defaults to today in `--tz`. `--projects-dir` defaults to `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`. Ticket 06 adds `--emails` for git commits.
+
+It prints a Markdown digest to stdout, one section per project and one bullet per turn (a prompt and Claude's final reply to it). It prints nothing, and exits 0, when there's no work that day. Exit 2 means bad input, 4 an unexpected error.
+
+```markdown
+# Work digest for 2026-12-16 (UTC)
+
+## demo-api
+
+Branches: feat/greeting
+
+- 00:00, continuing a prompt from 2026-12-15
+  - Prompt: Create greet.py with a function greet(name) ...
+  - Reply: I created `greet.py` ...
+- 10:09
+  - Prompt: ...
+  - Reply: ...
+```
+
+How turns are built:
+
+- A turn is a prompt plus everything Claude did until my next prompt in the same session. Agent notifications aren't prompts, so replies Claude gives after a background agent finishes belong to the turn that started it.
+- A turn appears under every project its lines touched, each line going by its own `cwd`. A worktree counts as its main repo. The project name is the repo folder's name, unless `--aliases` renames it.
+- Lines in folders outside `--include`, or inside `--sink`, don't count.
+- Turns started by a `/worklog:` command, and slash commands Claude never answered (`/clear`, `/autocompact`), are left out.
+- A turn shows on every day it has lines. On the day its prompt was sent, a turn whose reply came after midnight says "Reply: (continues on <date>)". On the next day it's marked "continuing a prompt from <date>".
+- Prompts are cut at a word to about 500 characters and replies to about 800, ending in " …".
+- `--include` globs work like `fnmatch`: `*` also crosses folders, and `dir/**` matches `dir` too. Windows paths (`C:\...`) are compared without regard to case or slash direction.
+
+Modules: `sessions.py` reads transcripts into records, `digest.py` builds turns and prints them, `clock.py` holds dates and timezones, `errors.py` the exit codes.
 
 ### Reading sessions: the raw transcript files
 
