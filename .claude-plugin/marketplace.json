@@ -1,0 +1,14 @@
+{
+  "name": "work-task-tracker",
+  "description": "Daily work logs and weekly reports from Claude Code sessions",
+  "owner": {
+    "name": "9akashnp8"
+  },
+  "plugins": [
+    {
+      "name": "worklog",
+      "source": "./plugins/worklog",
+      "description": "Draft daily work logs from your Claude Code sessions and build weekly reports from them"
+    }
+  ]
+}

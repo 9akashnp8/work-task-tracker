@@ -51,9 +51,10 @@ plugins/worklog/
     plan/SKILL.md
     doctor/SKILL.md
   bin/
-    worklog-digest          # Python 3, on Claude's PATH while the plugin is enabled
-  lib/                      # Python modules used by worklog-digest
-tests/
+    worklog-sink            # Python 3: writes to the sink repo, commits, pushes
+    worklog-digest          # Python 3: builds the day's digest
+  lib/worklog/              # Python modules behind both commands
+tests/                      # python3 -m unittest discover -s tests
   fixtures/                 # trimmed real sessions
 docs/
   spec.md
@@ -65,7 +66,7 @@ Every skill sets `disable-model-invocation: true`. They all write to git, so onl
 
 Skills are the current way to add commands. The docs say "Custom commands have been merged into skills", and `commands/` survives only for older plugins.
 
-`worklog-digest` lives in `bin/` because Claude Code puts that folder on the Bash tool's `PATH`. `${CLAUDE_PLUGIN_ROOT}` is not set inside Bash commands Claude runs, so a script path built from it would break.
+`worklog-sink` and `worklog-digest` live in `bin/` because Claude Code puts that folder on the Bash tool's `PATH`. `${CLAUDE_PLUGIN_ROOT}` is not set inside Bash commands Claude runs, so a script path built from it would break.
 
 ### Configuration: `userConfig`
 
@@ -77,9 +78,9 @@ Claude Code prompts for these when the plugin is enabled and stores them in my `
 | `include` | string, comma-separated globs | yes | `~/work/**, ~/clients/**` |
 | `git_author_emails` | string, comma-separated | yes | `me@company.com` |
 | `timezone` | string | no, default `local` | `Asia/Kolkata` |
-| `project_aliases` | string, `path=Name` pairs separated by `;` | no | `~/work/acme-bff=Acme Checkout BFF` |
+| `project_aliases` | string, `path=Name` pairs separated by `;` | no, default `none` | `~/work/acme-bff=Acme Checkout BFF` |
 
-Lists are plain comma-separated strings, not `multiple: true`. The docs don't say how an array value appears when substituted into a skill, so I'm not relying on it.
+Lists are plain comma-separated strings, not `multiple: true`. The docs don't say how an array value appears when substituted into a skill, so I'm not relying on it. The docs also don't say what an unset optional key turns into, so every optional key has a default, and `none` means no aliases.
 
 Skills pass these values to `worklog-digest` as command-line flags, using `${user_config.KEY}` substitution in the skill text. Claude Code substitutes non-sensitive values in skill content, and none of these are sensitive.
 
@@ -90,7 +91,7 @@ Skills pass these values to `worklog-digest` as command-line flags, using `${use
 ### Install and setup
 
 1. Create the private sink repo and clone it.
-2. `claude plugin marketplace add 9akashnp8/work-task-tracker`, then `claude plugin install worklog@<marketplace-name>`. Fill in the prompted settings.
+2. `claude plugin marketplace add 9akashnp8/work-task-tracker`, then `claude plugin install worklog@work-task-tracker`. Fill in the settings with `/plugin configure worklog@work-task-tracker`.
 3. Set `"cleanupPeriodDays": 365` in `~/.claude/settings.json`. Claude Code deletes transcripts after 30 days by default, which limits backfill.
 4. Run `/worklog:doctor`.
 
@@ -205,6 +206,8 @@ There are no item IDs. Claude matches work to items by meaning, and I confirm ev
 ## `/worklog:log <text>`
 
 Appends a bullet to `inbox/<today>.md`, commits (`log: 2026-12-15`), pushes. No review step, since I typed it.
+
+The skill has Claude run `worklog-sink log --sink ... --tz ... '<text>'` and report the result. All the file and git work happens in `worklog-sink`, which `/worklog:todo` and `/worklog:plan` reuse. It commits only the file it changed, so other staged changes in the sink stay out of the commit. Exit codes: 0 pushed, 1 git refused the commit (file left as it was), 2 bad input, 3 committed but not pushed. `WORKLOG_NOW` overrides the clock for tests.
 
 ## `/worklog:todo <text>`
 

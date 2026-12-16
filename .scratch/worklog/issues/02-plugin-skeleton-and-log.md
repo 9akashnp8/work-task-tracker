@@ -6,13 +6,13 @@ This ticket proves packaging, `userConfig`, skill substitution and git writes al
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A marketplace at the repo root lists one plugin, `worklog`, located in a subfolder
-- [ ] The plugin manifest declares all five `userConfig` keys from the spec, with types, descriptions and defaults
-- [ ] `claude plugin validate --strict` passes on the plugin
-- [ ] `claude --plugin-dir` loads it, and `/worklog:log <text>` appears with an argument hint
-- [ ] The skill sets `disable-model-invocation: true`, and Claude doesn't trigger it on its own when asked "log that I interviewed someone"
-- [ ] Running it creates or appends to `inbox/<today>.md` in the sink, then commits with `log: <date>` and pushes
-- [ ] If the push fails, the commit stays and the command says so
-- [ ] Today's date follows the `timezone` setting
+- [x] A marketplace at the repo root lists one plugin, `worklog`, located in a subfolder
+- [x] The plugin manifest declares all five `userConfig` keys from the spec, with types, descriptions and defaults
+- [x] `claude plugin validate --strict` passes on the plugin
+- [x] `claude --plugin-dir` loads it, and `/worklog:log <text>` appears with an argument hint
+- [x] The skill sets `disable-model-invocation: true`, and Claude doesn't trigger it on its own when asked "log that I interviewed someone"
+- [x] Running it creates or appends to `inbox/<today>.md` in the sink, then commits with `log: <date>` and pushes
+- [x] If the push fails, the commit stays and the command says so
+- [x] Today's date follows the `timezone` setting

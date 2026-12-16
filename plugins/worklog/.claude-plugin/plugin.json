@@ -1,0 +1,41 @@
+{
+  "name": "worklog",
+  "version": "0.1.0",
+  "description": "Draft daily work logs from your Claude Code sessions and build weekly reports from them",
+  "author": {
+    "name": "9akashnp8"
+  },
+  "repository": "https://github.com/9akashnp8/work-task-tracker",
+  "userConfig": {
+    "sink_path": {
+      "type": "directory",
+      "title": "Sink repo",
+      "description": "Local clone of the private git repo where daily logs and weekly reports are committed",
+      "required": true
+    },
+    "include": {
+      "type": "string",
+      "title": "Work directories",
+      "description": "Comma-separated globs. Only sessions run inside these count as work, e.g. ~/work/**, ~/clients/**",
+      "required": true
+    },
+    "git_author_emails": {
+      "type": "string",
+      "title": "Git author emails",
+      "description": "Comma-separated emails your commits use, for picking your commits out of git log",
+      "required": true
+    },
+    "timezone": {
+      "type": "string",
+      "title": "Timezone",
+      "description": "IANA timezone such as Asia/Kolkata, or 'local' for this machine's timezone. Decides which day work belongs to",
+      "default": "local"
+    },
+    "project_aliases": {
+      "type": "string",
+      "title": "Project names",
+      "description": "Optional display names as path=Name pairs separated by ';', e.g. ~/work/acme-bff=Acme Checkout BFF. Use 'none' for no aliases",
+      "default": "none"
+    }
+  }
+}
