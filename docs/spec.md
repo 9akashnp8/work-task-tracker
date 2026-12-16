@@ -120,7 +120,7 @@ It prints a Markdown digest to stdout, one section per project. Exit code 0 with
 
 ### Reading sessions: the raw transcript files
 
-Decided in ticket 01 by checking both options against real sessions written by Claude Code 2.1.347 and 2.1.348.
+Decided in ticket 01 by checking both options against real sessions written by Claude Code 2.1.347 and 2.1.348. The probe was then run on my Windows machine (474 sessions, Claude Code 2.1.270 to 2.1.330), and every field below holds there too.
 
 The Agent SDK (`claude-agent-sdk` 0.2.195) lost on three counts:
 
@@ -135,16 +135,19 @@ The docs warn the raw format "changes between versions". `scripts/probe_sessions
 What the files look like (2.1.348):
 
 - Sessions live at `~/.claude/projects/<encoded cwd>/<session-id>.jsonl`. Read only that level.
-- Subagents get their own files at `<session-id>/subagents/agent-<id>.jsonl`, with `isSidechain: true` on every line. Reading only the top level skips them. Skip any `isSidechain: true` line as well, in case that changes.
-- Only lines with `type` `user` or `assistant` matter. There are about a dozen other types (`attachment`, `system`, `queue-operation`, `cost-state`, `mode` and more). Ignore unknown types.
+- Subagents get their own files at `<session-id>/subagents/agent-<id>.jsonl`, and workflow agents go deeper at `<session-id>/subagents/workflows/<run>/agent-<id>.jsonl`. Every line in them has `isSidechain: true`. Reading only the top level skips them. Skip any `isSidechain: true` line as well, in case that changes.
+- Only lines with `type` `user` or `assistant` matter. There are about 30 other types (`attachment`, `system`, `api-request-blob`, `file-history-delta`, `custom-title` and more). Some of them repeat conversation content, `api-request-blob` especially, so reading them would double-count. Ignore every other type, including ones not seen yet.
 - Every `user` and `assistant` line has `timestamp` (ISO 8601 UTC, ending in `Z`), `cwd`, `gitBranch` and `sessionId`.
-- `cwd` can change inside one session, when Claude `cd`s somewhere. Assign each line to a project by its own `cwd`, mapped to that folder's git repo.
+- `cwd` can change inside one session, when Claude `cd`s somewhere or moves into a worktree. On my machine 279 of 474 sessions have more than one `cwd`. Assign each line to a project by its own `cwd`, mapped to that folder's git repo. A worktree belongs to its main repo, so use `git rev-parse --git-common-dir`, not `--show-toplevel`.
+- 94 of 474 sessions on my machine span more than one UTC date, so splitting by line timestamp matters.
 - One assistant reply is split over several lines (one per content block) that share `message.id`. Block types: `text`, `tool_use`, `thinking`.
-- User `message.content` is a string or a list of `text` and `tool_result` blocks. A line holding only `tool_result` blocks isn't a prompt.
+- User `message.content` is a string or a list of `text`, `tool_result` and `image` blocks. A line holding only `tool_result` blocks isn't a prompt. A prompt with a pasted image keeps its `text` blocks.
+- Assistant lines with `isApiErrorMessage: true` are API errors, not replies.
 - Lines with `isMeta: true` aren't prompts. They hold skill bodies ("Base directory for this skill: ..."), hook output and messages from other agents. Skip them, and skip `isCompactSummary: true` lines, which repeat earlier work.
-- Some non-meta user text isn't a prompt either: text starting with `<task-notification>`, `<local-command-stdout>` or `<local-command-caveat>`.
+- Some non-meta user text isn't a prompt either: text starting with `<task-notification>`, `<local-command-stdout>`, `<local-command-caveat>` or `[Request interrupted`. `<system-reminder>...</system-reminder>` blocks can be appended to a real prompt, so strip them instead of dropping the line.
 - A slash command looks like `<command-message>worklog:log</command-message>\n<command-name>/worklog:log</command-name>\n<command-args>...</command-args>`. Read it as the prompt `/worklog:log ...`. A built-in command with no Claude turn, such as `/autocompact`, has a `<command-name>` and nothing after it.
-- `Edit` and `Write` tool calls have `input.file_path`.
+- `Edit` and `Write` tool calls have `input.file_path`. A handful of old `Write` calls use `path` instead, so accept both. On Windows some file changes go through the `PowerShell` tool, and those won't show up as edited files.
+- One machine can hold hundreds of sessions and hundreds of thousands of lines. A file last modified before the requested day can't contain that day's lines, so skip it without opening it.
 
 Test data lives in `tests/fixtures/projects/`, laid out like the real folder. See `tests/fixtures/README.md`.
 

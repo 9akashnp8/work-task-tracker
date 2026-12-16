@@ -8,7 +8,7 @@ This needs the user's machine, where the local sessions live. Either connect it 
 
 **Blocked by:** None (can start immediately)
 
-**Status:** done here; the Windows check is waiting on the user
+**Status:** done
 
 - [x] On real sessions, `list_sessions()` and `get_session_messages()` were run, and the output shows whether messages carry timestamps, how tool calls (name, file path) appear, and how subagent messages are marked
 - [x] Checked whether the SDK reads local files with no network call or API key, and which Python version it needs
@@ -22,7 +22,7 @@ Raw transcript files, not the Agent SDK. The reasons and the format notes are in
 
 The user's computer couldn't be attached (Windows computers can't be used from cloud sessions on this account), so this was done against sessions in the cloud container, Claude Code 2.1.347 and 2.1.348. The fixtures come from fresh sessions recorded for the purpose, not the user's work.
 
-Still to do on the user's machine: run `python scripts/probe_sessions.py` and compare the output with the notes in the spec. If the keys match, nothing changes.
+The user ran `python scripts/probe_sessions.py` on their Windows machine: 474 sessions, Claude Code 2.1.270 to 2.1.330. The keys match. It also showed workflow agents nested under `subagents/workflows/`, worktrees, compactions, `[Request interrupted` text, `api-request-blob` lines that repeat content, and `Write` calls using `path`. The spec and ticket 04 now cover these.
 
 The user's machine is Windows. That raises issues for later tickets:
 
