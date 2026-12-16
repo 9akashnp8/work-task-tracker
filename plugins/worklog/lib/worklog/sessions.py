@@ -40,24 +40,33 @@ def read_records(projects_dir, modified_since=None):
     """Yield Records from every session file, file by file, in file order.
 
     Files last modified before `modified_since` (a UTC datetime) are skipped unopened.
-    Lines that aren't valid JSON, or lack the fields a record needs, are skipped.
+    Lines that aren't valid JSON, or lack the fields a record needs, are skipped. A line
+    seen before (same `uuid`, as when a resumed session copies earlier lines) is skipped.
     """
+    seen = set()
     for path in sorted(Path(projects_dir).glob("*/*.jsonl")):
         if modified_since is not None and path.stat().st_mtime < modified_since.timestamp():
             continue
-        yield from read_file(path)
+        for line in read_lines(path):
+            uuid = line.get("uuid")
+            if isinstance(uuid, str):
+                if uuid in seen:
+                    continue
+                seen.add(uuid)
+            record = to_record(line)
+            if record is not None:
+                yield record
 
 
-def read_file(path):
+def read_lines(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         for raw in f:
             try:
                 line = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            record = to_record(line) if isinstance(line, dict) else None
-            if record is not None:
-                yield record
+            if isinstance(line, dict):
+                yield line
 
 
 def to_record(line):
@@ -65,33 +74,57 @@ def to_record(line):
     if kind not in ("user", "assistant") or line.get("isSidechain"):
         return None
     message = line.get("message")
-    try:
-        time = datetime.fromisoformat(line["timestamp"].replace("Z", "+00:00"))
-        base = dict(time=time, session_id=line["sessionId"], cwd=line["cwd"], branch=line.get("gitBranch") or "")
-    except (KeyError, TypeError, AttributeError, ValueError):
+    time = parse_time(line.get("timestamp"))
+    session_id, cwd = line.get("sessionId"), line.get("cwd")
+    if time is None or not isinstance(message, dict) or not is_text(session_id) or not is_text(cwd):
         return None
-    if not isinstance(message, dict):
-        return None
+    branch = line.get("gitBranch")
+    branch = branch if is_text(branch) and branch != "HEAD" else ""  # HEAD means detached: no branch
+    base = dict(time=time, session_id=session_id, cwd=cwd, branch=branch)
     if kind == "user":
         text = prompt_text(line, message.get("content"))
         return Record(role="user", text=text, **base) if text else None
     if line.get("isApiErrorMessage"):
         return None
-    return Record(role="assistant", text=reply_text(message.get("content")), files=edited_files(message.get("content")), **base)
+    return Record(role="assistant", text=text_of(message.get("content")).strip(), files=edited_files(message.get("content")), **base)
+
+
+def is_text(value):
+    return isinstance(value, str) and value != ""
+
+
+def parse_time(value):
+    """A UTC-aware datetime from an ISO 8601 timestamp, or None if it's missing or has no offset."""
+    if not isinstance(value, str):
+        return None
+    try:
+        time = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return time if time.tzinfo is not None else None
+
+
+def blocks(content):
+    """Message content as a list of blocks: a plain string is one text block."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    return []
+
+
+def text_of(content):
+    return "\n".join(b.get("text") or "" for b in blocks(content) if b.get("type") == "text")
 
 
 def prompt_text(line, content):
-    """The prompt I typed, or None if this user line isn't one."""
+    """The prompt I typed, or None if this user line isn't one. A bare image reads as "(image)"."""
     if line.get("isMeta") or line.get("isCompactSummary"):
         return None
-    if isinstance(content, str):
-        parts = [content]
-    elif isinstance(content, list):
-        parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
-    else:
-        return None
-    text = SYSTEM_REMINDER.sub("", "\n".join(parts)).strip()
-    if not text or text.startswith(NOT_PROMPTS):
+    text = SYSTEM_REMINDER.sub("", text_of(content)).strip()
+    if not text:
+        return "(image)" if any(b.get("type") == "image" for b in blocks(content)) else None
+    if text.startswith(NOT_PROMPTS):
         return None
     name = COMMAND_NAME.search(text)
     if name:
@@ -100,20 +133,10 @@ def prompt_text(line, content):
     return text
 
 
-def reply_text(content):
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return ""
-    return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text").strip()
-
-
 def edited_files(content):
-    if not isinstance(content, list):
-        return []
     files = []
-    for b in content:
-        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in EDIT_TOOLS:
+    for b in blocks(content):
+        if b.get("type") == "tool_use" and b.get("name") in EDIT_TOOLS:
             tool_input = b.get("input") if isinstance(b.get("input"), dict) else {}
             path = tool_input.get("file_path") or tool_input.get("path") or tool_input.get("notebook_path")
             if isinstance(path, str):

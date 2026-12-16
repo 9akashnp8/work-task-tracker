@@ -11,6 +11,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "plugins" / "worklog" / "lib"))
 
+from transcript import line  # noqa: E402
 from worklog.sessions import read_records  # noqa: E402
 
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "projects"
@@ -48,20 +49,6 @@ class FixtureSessionsTest(unittest.TestCase):
         prompts = [r.text for r in self.records("07a761b5-569b-4b17-b791-0fb646dd7a4b") if r.role == "user"]
 
         self.assertEqual(prompts, ["/worklog:log Interviewed backend candidate, didn't decide yet"])
-
-
-def line(kind, content, **extra):
-    """A transcript line shaped like Claude Code's, with the fields the reader needs."""
-    return {
-        "type": kind,
-        "timestamp": "2026-12-15T10:00:00.000Z",
-        "sessionId": "s1",
-        "cwd": "/home/dev/work/api",
-        "gitBranch": "main",
-        "isSidechain": False,
-        "message": {"role": kind, "content": content},
-        **extra,
-    }
 
 
 class SyntheticSessionsTest(unittest.TestCase):
@@ -124,6 +111,36 @@ class SyntheticSessionsTest(unittest.TestCase):
         )
 
         self.assertEqual([r.text for r in records], ["Kept"])
+
+    def test_prompt_with_only_an_image_still_counts(self):
+        records = self.read(line("user", [{"type": "image", "source": {}}]))
+
+        self.assertEqual([r.text for r in records], ["(image)"])
+
+    def test_lines_with_a_bad_cwd_or_a_time_without_an_offset_are_skipped(self):
+        records = self.read(
+            line("user", "No offset", timestamp="2026-12-15T10:00:00"),
+            line("user", "Null cwd", cwd=None),
+            line("user", "Number cwd", cwd=7),
+            line("user", "Kept"),
+        )
+
+        self.assertEqual([r.text for r in records], ["Kept"])
+
+    def test_detached_head_reads_as_no_branch(self):
+        records = self.read(line("user", "On a detached head", gitBranch="HEAD"))
+
+        self.assertEqual([r.branch for r in records], [""])
+
+    def test_a_line_copied_into_another_file_is_read_once(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("s1", "s2"):
+            path = Path(tmp.name) / "-home-dev-work-api" / f"{name}.jsonl"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(line("user", "Once", uuid="u1")) + "\n")
+
+        self.assertEqual([r.text for r in read_records(tmp.name)], ["Once"])
 
     def test_files_last_modified_before_the_window_are_not_opened(self):
         tmp = tempfile.TemporaryDirectory()

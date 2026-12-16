@@ -113,12 +113,12 @@ Weeks use ISO week numbers. The plugin commits and pushes to this repo. If the p
 Nothing runs in the background and there are no hooks. A `SessionEnd` hook would only get a share of a 1.5-second time limit anyway. `/worklog:daily-log` reads sessions at the moment I run it, which also makes backfill free for any day still on disk.
 
 ```
-worklog-digest --include GLOBS [--date 2026-12-15] [--sink PATH] [--tz TZ] [--aliases ALIASES] [--projects-dir DIR]
+worklog-digest --include GLOBS --sink PATH [--date 2026-12-15] [--tz TZ] [--aliases ALIASES] [--projects-dir DIR]
 ```
 
 `--date` defaults to today in `--tz`. `--projects-dir` defaults to `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`. Ticket 06 adds `--emails` for git commits.
 
-It prints a Markdown digest to stdout, one section per project and one bullet per turn (a prompt and Claude's final reply to it). It prints nothing, and exits 0, when there's no work that day. Exit 2 means bad input, 4 an unexpected error.
+It prints a Markdown digest to stdout, one section per project and one bullet per turn (a prompt and Claude's final reply to it). It prints nothing, and exits 0, when there's no work that day. Exit 2 means bad input, including a projects folder that doesn't exist; 4 means an unexpected error. Output is always UTF-8, whatever the console's code page.
 
 ```markdown
 # Work digest for 2026-12-16 (UTC)
@@ -138,12 +138,22 @@ Branches: feat/greeting
 How turns are built:
 
 - A turn is a prompt plus everything Claude did until my next prompt in the same session. Agent notifications aren't prompts, so replies Claude gives after a background agent finishes belong to the turn that started it.
-- A turn appears under every project its lines touched, each line going by its own `cwd`. A worktree counts as its main repo. The project name is the repo folder's name, unless `--aliases` renames it.
+- A prompt that is only a pasted image reads as "(image)" and starts its own turn.
+- A turn appears under every project its lines touched, each line going by its own `cwd`. A worktree counts as its main repo. A folder that no longer exists (a removed worktree, a deleted subfolder) is looked up from its nearest existing parent folder. The project name is the repo folder's name, unless `--aliases` renames it. Two projects with the same folder name get their parent folder added (`client-a/api`, `client-b/api`).
+- The reply is the turn's final reply: the last text Claude wrote before my next prompt, whichever project it was written in. Every project the turn touched shows that same reply.
 - Lines in folders outside `--include`, or inside `--sink`, don't count.
-- Turns started by a `/worklog:` command, and slash commands Claude never answered (`/clear`, `/autocompact`), are left out.
-- A turn shows on every day it has lines. On the day its prompt was sent, a turn whose reply came after midnight says "Reply: (continues on <date>)". On the next day it's marked "continuing a prompt from <date>".
-- Prompts are cut at a word to about 500 characters and replies to about 800, ending in " …".
-- `--include` globs work like `fnmatch`: `*` also crosses folders, and `dir/**` matches `dir` too. Windows paths (`C:\...`) are compared without regard to case or slash direction.
+- Turns started by a `/worklog:` command, and slash commands Claude never answered (`/clear`, `/autocompact`), are left out. After `/worklog:daily-log` or `/worklog:weekly-report`, the rest of that session is me reviewing the draft, so it's left out too. Go back to work in a new session (or after `/clear`).
+- A turn shows on every day it has lines. If the final reply came on a later day, the earlier day says "Reply: (continues on <date>)". On a later day the bullet is marked "continuing a prompt from <date>"; if the final reply came on an earlier day, it says "Reply: (given on <date>)".
+- Prompts are cut to about 500 characters and replies to about 800, ending in " …". The cut is at a word when one ends near the limit, otherwise mid-word.
+- `--include` globs work like `fnmatch`: `*` also crosses folders, and `dir/**` matches `dir` too. Windows paths (`C:\...`) are compared without regard to case or slash direction, in globs, `--sink`, `--aliases` and project names alike.
+- `--aliases` pairs are split at `;`, and each pair at its last `=`, so a path may contain `=` but not `;`.
+- `Branches:` lists the branches seen that day. A detached HEAD isn't a branch and is left out.
+- Git is called once per distinct folder, with a 10-second limit. Without git, or for a folder git can't read, the folder's own name is the project name.
+
+Known limits:
+
+- A removed worktree that lived outside its repo (say `~/work/api-feature`) can't be traced back to the repo, so it shows under its own folder name.
+- A deleted folder is looked up from its nearest existing parent. If that parent is inside some other repo (a dotfiles repo in `~`, say), the work lands under that repo.
 
 Modules: `sessions.py` reads transcripts into records, `digest.py` builds turns and prints them, `clock.py` holds dates and timezones, `errors.py` the exit codes.
 
@@ -166,11 +176,11 @@ What the files look like (2.1.348):
 - Sessions live at `~/.claude/projects/<encoded cwd>/<session-id>.jsonl`. Read only that level.
 - Subagents get their own files at `<session-id>/subagents/agent-<id>.jsonl`, and workflow agents go deeper at `<session-id>/subagents/workflows/<run>/agent-<id>.jsonl`. Every line in them has `isSidechain: true`. Reading only the top level skips them. Skip any `isSidechain: true` line as well, in case that changes.
 - Only lines with `type` `user` or `assistant` matter. There are about 30 other types (`attachment`, `system`, `api-request-blob`, `file-history-delta`, `custom-title` and more). Some of them repeat conversation content, `api-request-blob` especially, so reading them would double-count. Ignore every other type, including ones not seen yet.
-- Every `user` and `assistant` line has `timestamp` (ISO 8601 UTC, ending in `Z`), `cwd`, `gitBranch` and `sessionId`.
+- Every `user` and `assistant` line has `timestamp` (ISO 8601 UTC, ending in `Z`), `cwd`, `gitBranch`, `sessionId` and `uuid`. A line whose timestamp has no offset, or whose `cwd` or `sessionId` isn't a string, is skipped. A `uuid` already read is skipped, in case a resumed or forked session copies earlier lines into its own file. `gitBranch` is `HEAD` on a detached HEAD; the reader turns that into no branch.
 - `cwd` can change inside one session, when Claude `cd`s somewhere or moves into a worktree. On my machine 279 of 474 sessions have more than one `cwd`. Assign each line to a project by its own `cwd`, mapped to that folder's git repo. A worktree belongs to its main repo, so use `git rev-parse --git-common-dir`, not `--show-toplevel`.
 - 94 of 474 sessions on my machine span more than one UTC date, so splitting by line timestamp matters.
 - One assistant reply is split over several lines (one per content block) that share `message.id`. Block types: `text`, `tool_use`, `thinking`.
-- User `message.content` is a string or a list of `text`, `tool_result` and `image` blocks. A line holding only `tool_result` blocks isn't a prompt. A prompt with a pasted image keeps its `text` blocks.
+- User `message.content` is a string or a list of `text`, `tool_result` and `image` blocks. A line holding only `tool_result` blocks isn't a prompt. A prompt with a pasted image keeps its `text` blocks; a prompt with only an image has no text and reads as "(image)".
 - Assistant lines with `isApiErrorMessage: true` are API errors, not replies.
 - Lines with `isMeta: true` aren't prompts. They hold skill bodies ("Base directory for this skill: ..."), hook output and messages from other agents. Skip them, and skip `isCompactSummary: true` lines, which repeat earlier work.
 - Some non-meta user text isn't a prompt either: text starting with `<task-notification>`, `<local-command-stdout>`, `<local-command-caveat>` or `[Request interrupted`. `<system-reminder>...</system-reminder>` blocks can be appended to a real prompt, so strip them instead of dropping the line.

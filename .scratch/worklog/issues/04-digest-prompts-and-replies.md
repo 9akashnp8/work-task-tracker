@@ -26,3 +26,16 @@
 - Tested at two seams agreed with the user: the session reader against the fixtures plus synthetic lines, and the `worklog-digest` command against fixtures and temporary git repos (worktree, aliases, Windows paths).
 - Ran it on this cloud session's own transcript for 2026-12-15 and 2026-12-16. Prompts and final replies came out right. `/autocompact` and agent notifications were left out, and the turns before and after midnight landed on the right days.
 - `--emails` isn't accepted yet. Ticket 06 adds it with the git commits.
+- Code review (spec and standards) found and fixed:
+  - The reply is now the turn's final reply across midnight and across projects. An earlier version showed a "Let me look…" progress line as the reply when the answer came after midnight, or when it was written in another project.
+  - Image-only prompts start their own turn as "(image)". Before, their reply overwrote the previous turn's.
+  - Lines with no timestamp offset or a non-string `cwd` are skipped. Before, they crashed the whole digest.
+  - Removed worktrees and deleted subfolders map to their repo via the nearest existing parent.
+  - Projects are keyed by repo folder, so two repos called `api` stay apart (`client-a/api`, `client-b/api`).
+  - Review turns after `/worklog:daily-log` or `/worklog:weekly-report` in the same session are left out.
+  - A missing projects folder is exit 2, `--sink` is required, and output is UTF-8 on any console.
+  - No git on PATH, or a hung git, falls back to the folder name.
+  - Prompts no longer lose everything after an early space when a long URL follows.
+  - Windows case is ignored in globs, sink, aliases and project names. Alias paths may contain `=`.
+  - Lines already read (same `uuid`) are skipped. The midnight fixture got fresh uuids for this.
+- Known limits are listed in the spec under "How turns are built".

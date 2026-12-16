@@ -14,30 +14,38 @@ import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, tzinfo
 from pathlib import Path
 
 from worklog.clock import day_bounds, resolve_tz, today
 from worklog.errors import ExitCode, UsageError
-from worklog.sessions import read_records
+from worklog.sessions import Record, read_records
 
 PROMPT_LIMIT = 500
 REPLY_LIMIT = 800
 OWN_COMMANDS = "/worklog:"
+# After these, the rest of the session is me reviewing a draft, not work.
+REVIEW_COMMANDS = ("/worklog:daily-log", "/worklog:weekly-report")
+GIT_TIMEOUT = 10  # seconds; a folder on a stalled network drive shouldn't hang the digest
 
 
 # ---------------------------------------------------------------- paths
 
 
 def normalise(path):
-    """A path in a form two paths can be compared in: forward slashes, no trailing slash.
+    """Forward slashes and no trailing slash, so two spellings of one folder compare equal."""
+    path = path.replace("\\", "/")
+    return path.rstrip("/") or path[:1]
 
-    Windows paths (C:\\... or C:/...) are also lower-cased, since Windows ignores case.
-    """
-    path = path.replace("\\", "/").rstrip("/")
-    if re.match(r"^[A-Za-z]:/", path + "/") or os.name == "nt":
-        path = path.lower()
-    return path
+
+def ignores_case(path):
+    """Windows paths (C:/...) are compared without regard to case, wherever the digest runs."""
+    return os.name == "nt" or re.match(r"^[A-Za-z]:(/|$)", path) is not None
+
+
+def folded(path):
+    """A key for a normalised path: lower-cased when it's a Windows path."""
+    return path.lower() if ignores_case(path) else path
 
 
 def expand(path):
@@ -45,7 +53,7 @@ def expand(path):
 
 
 def is_inside(path, folder):
-    return path == folder or path.startswith(folder + "/")
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
 def matches_any(path, globs):
@@ -53,8 +61,24 @@ def matches_any(path, globs):
     return any(fnmatch.fnmatchcase(path, g) or (g.endswith("/**") and path == g[:-3]) for g in globs)
 
 
+class Scope:
+    """Which working folders count: inside an --include glob and not inside the sink."""
+
+    def __init__(self, include, sink):
+        self.globs = [expand(g) for g in include.split(",") if g.strip()]
+        if not self.globs:
+            raise UsageError("--include needs at least one folder glob")
+        self.sink = expand(sink)
+
+    def contains(self, cwd):
+        path, globs, sink = normalise(cwd), self.globs, self.sink
+        if ignores_case(path):
+            path, globs, sink = path.lower(), [g.lower() for g in globs], sink.lower()
+        return matches_any(path, globs) and not is_inside(path, sink)
+
+
 def parse_aliases(text):
-    """'path=Name; path=Name' (or 'none') into {normalised path: Name}."""
+    """'path=Name; path=Name' (or 'none') into {folded path: Name}. A path may itself hold '='."""
     aliases = {}
     if text.strip().lower() in ("", "none"):
         return aliases
@@ -63,41 +87,82 @@ def parse_aliases(text):
             continue
         if "=" not in pair:
             raise UsageError(f"project alias needs the form path=Name: {pair.strip()}")
-        path, name = pair.split("=", 1)
-        aliases[expand(path)] = name.strip()
+        path, name = pair.rsplit("=", 1)
+        aliases[folded(expand(path))] = name.strip()
     return aliases
 
 
 class Projects:
-    """Names the project a working folder belongs to: its git repo, worktrees included."""
+    """Maps a working folder to its project: its git repo, worktrees included."""
 
     def __init__(self, aliases):
         self.aliases = aliases
-        self.roots = {}
+        self.keys = {}  # cwd -> project key (the folded repo folder)
+        self.spelling = {}  # project key -> repo folder as first seen
 
-    def root(self, cwd):
-        """The repo folder for cwd, spelled as on disk (or as in the transcript, outside git)."""
-        if cwd not in self.roots:
-            self.roots[cwd] = (repo_root(cwd) or cwd).replace("\\", "/").rstrip("/")
-        return self.roots[cwd]
+    def key(self, cwd):
+        if cwd not in self.keys:
+            root = normalise(repo_root(cwd) or cwd)
+            self.keys[cwd] = folded(root)
+            self.spelling.setdefault(self.keys[cwd], root)
+        return self.keys[cwd]
 
-    def name(self, cwd):
-        root = self.root(cwd)
-        return self.aliases.get(normalise(root)) or root.rsplit("/", 1)[-1] or root
+    def names(self, keys):
+        """Display names for project keys: the alias, else the folder name. Folder names
+        shared by two projects get their parent folders added until they differ."""
+        names, depth = {}, 1
+        pending = list(keys)
+        while pending:
+            tried = {k: self.aliases.get(k) or tail(self.spelling[k], depth) for k in pending}
+            counts = defaultdict(int)
+            for name in tried.values():
+                counts[name.lower()] += 1
+            pending = []
+            for k, name in tried.items():
+                if counts[name.lower()] == 1 or k in self.aliases or name == self.spelling[k]:
+                    names[k] = name
+                else:
+                    pending.append(k)
+            depth += 1
+        return names
+
+
+def tail(path, parts):
+    return "/".join(path.split("/")[-parts:]) or path
 
 
 def repo_root(cwd):
-    """The main repo folder for cwd, so a worktree maps to the repo it came from. None outside git."""
-    if not os.path.isdir(cwd):
+    """The main repo folder for cwd, so a worktree maps to the repo it came from.
+
+    A folder that's gone (a removed worktree, a deleted subfolder) is looked up from its
+    nearest existing parent. None outside git, or when git isn't available.
+    """
+    folder = existing_parent(cwd)
+    if folder is None:
         return None
-    result = subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True, stdin=subprocess.DEVNULL,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if result.returncode != 0:
         return None
     common = Path(result.stdout.strip())
     return str(common.parent if common.name == ".git" else common)
+
+
+def existing_parent(cwd):
+    """cwd, or its nearest parent folder that exists. None for a path from another OS."""
+    if not os.path.isabs(cwd):
+        return None
+    path = Path(cwd)
+    while not path.is_dir():
+        if path.parent == path:
+            return None
+        path = path.parent
+    return str(path)
 
 
 # ---------------------------------------------------------------- turns
@@ -107,17 +172,34 @@ def repo_root(cwd):
 class Turn:
     """One prompt and everything Claude did until the next prompt in the same session."""
 
-    prompt: object = None  # the user Record, or None if the session's file starts mid-turn
-    records: list = field(default_factory=list)  # assistant Records
+    prompt: Record = None  # None if the session's file starts mid-turn
+    replies: list = field(default_factory=list)  # assistant Records
+
+    @property
+    def records(self):
+        return ([self.prompt] if self.prompt else []) + self.replies
+
+    @property
+    def session_id(self):
+        return self.records[0].session_id
+
+    @property
+    def prompt_text(self):
+        return self.prompt.text if self.prompt else ""
+
+    @property
+    def final_reply(self):
+        """The last assistant text in the turn, or None if Claude wrote none."""
+        return next((r for r in reversed(self.replies) if r.text), None)
 
     @property
     def is_own_command(self):
-        return self.prompt is not None and self.prompt.text.startswith(OWN_COMMANDS)
+        return self.prompt_text.startswith(OWN_COMMANDS)
 
     @property
     def is_local_command(self):
         """A slash command Claude never answered, like /clear or /autocompact."""
-        return self.prompt is not None and self.prompt.text.startswith("/") and not self.records
+        return self.prompt_text.startswith("/") and not self.replies
 
 
 def build_turns(records):
@@ -130,94 +212,131 @@ def build_turns(records):
             if record.session_id not in current:
                 current[record.session_id] = Turn()
                 turns.append(current[record.session_id])
-            current[record.session_id].records.append(record)
+            current[record.session_id].replies.append(record)
     return turns
+
+
+def work_turns(turns):
+    """Turns that are work: not /worklog: commands, unanswered slash commands, or the
+    review that follows a /worklog:daily-log or /worklog:weekly-report in its session."""
+    reviewing = set()
+    for turn in turns:
+        if turn.prompt_text.startswith(REVIEW_COMMANDS):
+            reviewing.add(turn.session_id)
+        if turn.session_id in reviewing or turn.is_own_command or turn.is_local_command:
+            continue
+        yield turn
 
 
 # ---------------------------------------------------------------- digest
 
 
+@dataclass(frozen=True)
+class Day:
+    """One calendar day in the digest's timezone."""
+
+    date: date
+    tz_name: str
+    start: datetime  # UTC
+    end: datetime  # UTC
+    tz: tzinfo  # None for this machine's local timezone
+
+    @classmethod
+    def of(cls, day, tz_name):
+        start, end = day_bounds(day, tz_name)
+        return cls(day, tz_name, start, end, resolve_tz(tz_name))
+
+    def contains(self, record):
+        return self.start <= record.time < self.end
+
+    def local_time(self, record):
+        return record.time.astimezone(self.tz)
+
+    def local_date(self, record):
+        return self.local_time(record).date().isoformat()
+
+
+@dataclass
+class Bullet:
+    time: datetime
+    lines: list
+    branches: set
+
+
 def build_digest(args):
-    day = date.fromisoformat(args.date) if args.date else today(args.tz)
-    tz = resolve_tz(args.tz)
-    start, end = day_bounds(day, args.tz)
-    globs = [expand(g) for g in args.include.split(",") if g.strip()]
-    if not globs:
-        raise UsageError("--include needs at least one folder glob")
-    sink = expand(args.sink) if args.sink else None
+    day = Day.of(args.date or today(args.tz), args.tz)
+    scope = Scope(args.include, args.sink)
     projects = Projects(parse_aliases(args.aliases))
+    if not Path(args.projects_dir).is_dir():
+        raise UsageError(f"no Claude Code projects folder at {args.projects_dir}")
 
-    def counts(record):
-        path = normalise(record.cwd)
-        return matches_any(path, globs) and not (sink and is_inside(path, sink))
+    bullets = defaultdict(list)  # project key -> [Bullet]
+    for turn in work_turns(build_turns(read_records(args.projects_dir, modified_since=day.start))):
+        for key, records in records_by_project(turn, projects, scope).items():
+            todays = [r for r in records if day.contains(r)]
+            if todays:
+                bullets[key].append(render_turn(turn, todays, day))
 
-    def on_day(record):
-        return start <= record.time < end
-
-    def local(record):
-        return record.time.astimezone(tz)
-
-    by_project = defaultdict(list)  # name -> [(sort time, bullet lines, branches)]
-    for turn in build_turns(read_records(args.projects_dir, modified_since=start)):
-        if turn.is_own_command or turn.is_local_command:
-            continue
-        everything = ([turn.prompt] if turn.prompt else []) + turn.records
-        for name, project_records in group_by_project(everything, projects, counts).items():
-            todays = [r for r in project_records if on_day(r)]
-            if not todays:
-                continue
-            by_project[name].append(render_turn(turn, todays, project_records, on_day, local))
-
-    return render(day, args.tz, by_project)
+    return render(day, projects.names(bullets), bullets)
 
 
-def group_by_project(records, projects, counts):
+def records_by_project(turn, projects, scope):
     groups = defaultdict(list)
-    for record in records:
-        if counts(record):
-            groups[projects.name(record.cwd)].append(record)
+    for record in turn.records:
+        if scope.contains(record.cwd):
+            groups[projects.key(record.cwd)].append(record)
     return groups
 
 
-def render_turn(turn, todays, project_records, on_day, local):
-    first = todays[0]
-    heading = f"- {local(first).strftime('%H:%M')}"
-    if turn.prompt is not None and not on_day(turn.prompt):
-        heading += f", continuing a prompt from {local(turn.prompt).date().isoformat()}"
+def render_turn(turn, todays, day):
+    """A turn's bullet for one project on one day; `todays` are that project's records that day."""
+    heading = f"- {day.local_time(todays[0]).strftime('%H:%M')}"
+    if turn.prompt is not None and not day.contains(turn.prompt):
+        heading += f", continuing a prompt from {day.local_date(turn.prompt)}"
     lines = [heading]
     if turn.prompt is not None:
         lines.append(f"  - Prompt: {shorten(turn.prompt.text, PROMPT_LIMIT)}")
-    replies = [r for r in todays if r.role == "assistant" and r.text]
-    if replies:
-        lines.append(f"  - Reply: {shorten(replies[-1].text, REPLY_LIMIT)}")
-    else:
-        later = [r for r in project_records if r.time > todays[-1].time and r.role == "assistant"]
-        note = f"continues on {local(later[0]).date().isoformat()}" if later else "none"
-        lines.append(f"  - Reply: ({note})")
-    branches = {r.branch for r in todays if r.branch and r.branch != "HEAD"}
-    return first.time, lines, branches
+    lines.append(f"  - Reply: {reply_for(turn, day)}")
+    branches = {r.branch for r in todays if r.branch}
+    return Bullet(todays[0].time, lines, branches)
+
+
+def reply_for(turn, day):
+    reply = turn.final_reply
+    if reply is None:
+        return "(none)"
+    if reply.time >= day.end:
+        return f"(continues on {day.local_date(reply)})"
+    if reply.time < day.start:
+        return f"(given on {day.local_date(reply)})"
+    return shorten(reply.text, REPLY_LIMIT)
 
 
 def shorten(text, limit):
+    """Text on one line, cut to about `limit` characters at a word, ending " …"."""
     text = " ".join(text.split())
     if len(text) <= limit:
         return text
-    cut = text[:limit].rsplit(" ", 1)[0]
-    return cut + " …"
+    cut = text[:limit]
+    if text[limit] != " ":
+        space = cut.rfind(" ")
+        if space > limit * 0.8:  # a word ends close to the limit; otherwise cut mid-word
+            cut = cut[:space]
+    return cut.rstrip() + " …"
 
 
-def render(day, tz_name, by_project):
-    if not by_project:
+def render(day, names, bullets):
+    if not bullets:
         return ""
-    out = [f"# Work digest for {day.isoformat()} ({tz_name})"]
-    for name in sorted(by_project, key=str.lower):
-        turns = sorted(by_project[name], key=lambda t: t[0])
-        branches = sorted(set().union(*(b for _, _, b in turns)))
-        out += ["", f"## {name}", ""]
+    out = [f"# Work digest for {day.date.isoformat()} ({day.tz_name})"]
+    for key in sorted(bullets, key=lambda k: names[k].lower()):
+        turns = sorted(bullets[key], key=lambda b: b.time)
+        branches = sorted(set().union(*(b.branches for b in turns)))
+        out += ["", f"## {names[key]}", ""]
         if branches:
             out += [f"Branches: {', '.join(branches)}", ""]
-        for _, lines, _ in turns:
-            out += lines
+        for bullet in turns:
+            out += bullet.lines
     return "\n".join(out) + "\n"
 
 
@@ -229,23 +348,28 @@ def default_projects_dir():
     return str(Path(config) / "projects") if config else str(Path.home() / ".claude" / "projects")
 
 
+def iso_date(text):
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be YYYY-MM-DD, got: {text}")
+
+
 def main(argv):
+    # Windows consoles and pipes default to a legacy code page; the digest is UTF-8 Markdown.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="worklog-digest", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--date", help="day to digest, YYYY-MM-DD (default: today)")
+    parser.add_argument("--date", type=iso_date, help="day to digest, YYYY-MM-DD (default: today)")
     parser.add_argument("--include", required=True, help="comma-separated globs of work folders")
-    parser.add_argument("--sink", help="the sink repo; sessions inside it are skipped")
+    parser.add_argument("--sink", required=True, help="the sink repo; sessions inside it are skipped")
     parser.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
     parser.add_argument("--aliases", default="none", help="'path=Name; path=Name', or 'none'")
     parser.add_argument("--projects-dir", default=default_projects_dir(),
                         help="Claude Code's projects folder (default: ~/.claude/projects)")
     args = parser.parse_args(argv)
     try:
-        if args.date:
-            try:
-                date.fromisoformat(args.date)
-            except ValueError:
-                raise UsageError(f"--date must be YYYY-MM-DD, got: {args.date}")
         sys.stdout.write(build_digest(args))
         return ExitCode.OK
     except UsageError as e:

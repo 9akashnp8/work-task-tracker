@@ -3,11 +3,13 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from sink_case import GIT_ENV, REPO_ROOT, git
+from transcript import line
 
 DIGEST_CMD = REPO_ROOT / "plugins" / "worklog" / "bin" / "worklog-digest"
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "projects"
@@ -100,10 +102,7 @@ class FixtureDigestTest(unittest.TestCase):
 
 def entry(kind, text, cwd, time, session="s1", branch="main"):
     content = text if kind == "user" else [{"type": "text", "text": text}]
-    return {
-        "type": kind, "timestamp": time, "sessionId": session, "cwd": cwd, "gitBranch": branch,
-        "isSidechain": False, "message": {"role": kind, "content": content},
-    }
+    return line(kind, content, timestamp=time, sessionId=session, cwd=cwd, gitBranch=branch)
 
 
 class SyntheticDigestTest(unittest.TestCase):
@@ -156,7 +155,158 @@ class SyntheticDigestTest(unittest.TestCase):
         out = self.digest().stdout
 
         self.assertIn("## api\n\nBranches: main\n\n- 09:02\n  - Prompt: Update the client and the server\n  - Reply: Server done too.\n", out)
-        self.assertIn("## web\n\nBranches: main\n\n- 09:00\n  - Prompt: Update the client and the server\n  - Reply: Client done.\n", out)
+        self.assertIn("## web\n\nBranches: main\n\n- 09:00\n  - Prompt: Update the client and the server\n  - Reply: Server done too.\n", out)
+
+    def test_mid_turn_text_before_midnight_is_not_the_reply(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "Find the bug", str(web), "2026-12-15T23:50:00Z"),
+            entry("assistant", "Let me look at the code first.", str(web), "2026-12-15T23:51:00Z"),
+            entry("assistant", "Found it: an off-by-one.", str(web), "2026-12-16T00:10:00Z"),
+        )
+
+        first = self.digest().stdout
+        second = run_digest("--date", "2026-12-16", projects=self.projects, include=f"{self.tmp}/work/**",
+                            sink="/nowhere").stdout
+
+        self.assertIn("  - Prompt: Find the bug\n  - Reply: (continues on 2026-12-16)\n", first)
+        self.assertIn("continuing a prompt from 2026-12-15\n  - Prompt: Find the bug\n"
+                      "  - Reply: Found it: an off-by-one.\n", second)
+
+    def test_a_later_day_with_only_tool_calls_points_back_to_the_reply(self):
+        web = self.repo("web")
+        tool_only = entry("assistant", "", str(web), "2026-12-16T00:05:00Z")
+        tool_only["message"]["content"] = [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]
+        self.session(
+            entry("user", "Tidy up", str(web), "2026-12-15T23:50:00Z"),
+            entry("assistant", "Tidied.", str(web), "2026-12-15T23:55:00Z"),
+            tool_only,
+        )
+
+        out = run_digest("--date", "2026-12-16", projects=self.projects, include=f"{self.tmp}/work/**",
+                         sink="/nowhere").stdout
+
+        self.assertIn("  - Prompt: Tidy up\n  - Reply: (given on 2026-12-15)\n", out)
+
+    def test_a_prompt_with_only_an_image_starts_its_own_turn(self):
+        web = self.repo("web")
+        image = entry("user", "", str(web), "2026-12-15T09:02:00Z")
+        image["message"]["content"] = [{"type": "image", "source": {}}]
+        self.session(
+            entry("user", "Fix the header", str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Header fixed.", str(web), "2026-12-15T09:01:00Z"),
+            image,
+            entry("assistant", "That is the footer.", str(web), "2026-12-15T09:03:00Z"),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("  - Prompt: Fix the header\n  - Reply: Header fixed.\n", out)
+        self.assertIn("  - Prompt: (image)\n  - Reply: That is the footer.\n", out)
+
+    def test_removed_worktrees_and_deleted_subfolders_still_count_as_their_repo(self):
+        api = self.repo("billing-api")
+        worktree = api / ".claude" / "worktrees" / "fix"
+        git(api, "worktree", "add", "-q", "-b", "fix", str(worktree))
+        git(api, "worktree", "remove", str(worktree))
+        self.session(
+            entry("user", "In a removed worktree", str(worktree), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(worktree), "2026-12-15T09:01:00Z"),
+            entry("user", "In a deleted folder", str(api / "gone" / "deeper"), "2026-12-15T10:00:00Z"),
+            entry("assistant", "Done.", str(api / "gone" / "deeper"), "2026-12-15T10:01:00Z"),
+        )
+
+        out = self.digest().stdout
+
+        self.assertEqual(out.count("## "), 1, out)
+        self.assertIn("## billing-api\n", out)
+
+    def test_two_repos_with_the_same_folder_name_stay_apart(self):
+        one, two = self.repo("client-a/api"), self.repo("client-b/api")
+        self.session(
+            entry("user", "Work for A", str(one), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(one), "2026-12-15T09:01:00Z"),
+            entry("user", "Work for B", str(two), "2026-12-15T10:00:00Z"),
+            entry("assistant", "Done.", str(two), "2026-12-15T10:01:00Z"),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("## client-a/api\n", out)
+        self.assertIn("## client-b/api\n", out)
+
+    def test_reviewing_a_daily_log_is_not_work(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "<command-name>/worklog:daily-log</command-name>", str(web), "2026-12-15T17:00:00Z"),
+            entry("assistant", "Here's the draft.", str(web), "2026-12-15T17:01:00Z"),
+            entry("user", "Drop the third bullet", str(web), "2026-12-15T17:02:00Z"),
+            entry("assistant", "Dropped.", str(web), "2026-12-15T17:03:00Z"),
+        )
+        self.session(
+            entry("user", "Real work", str(web), "2026-12-15T18:00:00Z", session="s2"),
+            entry("assistant", "Done.", str(web), "2026-12-15T18:01:00Z", session="s2"),
+            name="s2",
+        )
+
+        out = self.digest().stdout
+
+        self.assertNotIn("third bullet", out)
+        self.assertIn("  - Prompt: Real work\n", out)
+
+    def test_a_missing_projects_folder_is_an_error(self):
+        result = self.digest()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("projects", result.stderr)
+
+    def test_a_long_word_after_an_early_space_is_cut_not_dropped(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "see https://example.com/" + "x" * 600, str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web), "2026-12-15T09:01:00Z"),
+        )
+
+        prompt = next(l for l in self.digest().stdout.splitlines() if l.startswith("  - Prompt: "))
+
+        self.assertGreater(len(prompt), 400)
+        self.assertTrue(prompt.endswith("x …"))
+
+    def test_output_is_utf8_whatever_the_console_encoding(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "日本語のテスト 🚀", str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web), "2026-12-15T09:01:00Z"),
+        )
+
+        result = subprocess.run(
+            [str(DIGEST_CMD), "--projects-dir", str(self.projects), "--include", f"{self.tmp}/work/**",
+             "--sink", "/nowhere", "--tz", "UTC", "--date", "2026-12-15"],
+            env={**os.environ, **GIT_ENV, "PYTHONIOENCODING": "cp1252"}, capture_output=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("日本語のテスト 🚀".encode(), result.stdout)
+
+    def test_without_git_on_path_folders_are_named_as_they_are(self):
+        web = self.repo("web")
+        (web / "src").mkdir()
+        self.session(
+            entry("user", "Some work", str(web / "src"), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web / "src"), "2026-12-15T09:01:00Z"),
+        )
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").symlink_to(sys.executable)
+
+        result = subprocess.run(
+            [str(DIGEST_CMD), "--projects-dir", str(self.projects), "--include", f"{self.tmp}/work/**",
+             "--sink", "/nowhere", "--tz", "UTC", "--date", "2026-12-15"],
+            env={**os.environ, "PATH": str(bin_dir)}, capture_output=True, text=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("## src\n", result.stdout)
 
     def test_long_prompts_and_replies_are_cut_at_a_word(self):
         web = self.repo("web")
@@ -202,6 +352,22 @@ class SyntheticDigestTest(unittest.TestCase):
 
         self.assertIn("## Api\n", out)
         self.assertNotIn("Log stuff", out)
+
+    def test_windows_case_is_ignored_in_globs_project_names_and_aliases(self):
+        self.session(
+            entry("user", "First", "C:\\Users\\Dev\\Work\\Api", "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", "C:\\Users\\Dev\\Work\\Api", "2026-12-15T09:01:00Z"),
+            entry("user", "Second", "c:\\users\\dev\\work\\api", "2026-12-15T10:00:00Z"),
+            entry("assistant", "Done.", "c:\\users\\dev\\work\\api", "2026-12-15T10:01:00Z"),
+            entry("user", "Third", "C:\\a=b\\repo", "2026-12-15T11:00:00Z"),
+            entry("assistant", "Done.", "C:\\a=b\\repo", "2026-12-15T11:01:00Z"),
+        )
+
+        out = self.digest("--aliases", "C:\\a=b\\repo=Odd Name", include="*/Work/**,*/a=b/*").stdout
+
+        self.assertEqual(out.count("## "), 2, out)
+        self.assertIn("## Api\n", out)
+        self.assertIn("## Odd Name\n", out)
 
 
 if __name__ == "__main__":
