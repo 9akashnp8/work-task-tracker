@@ -30,6 +30,10 @@ def git(cwd, *args):
     ).stdout
 
 
+NOW = "2026-12-15T10:00:00+00:00"
+DAY = "2026-12-15"
+
+
 class SinkLogTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -41,10 +45,11 @@ class SinkLogTest(unittest.TestCase):
         git(self.tmp, "clone", str(self.remote), str(self.sink))
         git(self.sink, "commit", "--allow-empty", "-m", "init")
         git(self.sink, "push", "-u", "origin", "main")
+        self.inbox = self.sink / "inbox" / f"{DAY}.md"
 
-    def log(self, *args, now="2026-12-15T10:00:00+00:00", tz="UTC"):
+    def log(self, *args, now=NOW, tz="UTC", sink=None):
         return subprocess.run(
-            [str(SINK_CMD), "log", "--sink", str(self.sink), "--tz", tz, *args],
+            [str(SINK_CMD), "log", "--sink", str(sink or self.sink), "--tz", tz, *args],
             env={**os.environ, **GIT_ENV, "WORKLOG_NOW": now},
             capture_output=True,
             text=True,
@@ -57,9 +62,8 @@ class SinkLogTest(unittest.TestCase):
         result = self.log("Interviewed backend candidate")
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        inbox = self.sink / "inbox" / "2026-12-15.md"
-        self.assertEqual(inbox.read_text(), "- Interviewed backend candidate\n")
-        self.assertEqual(self.remote_log()[0], "log: 2026-12-15")
+        self.assertEqual(self.inbox.read_text(), "- Interviewed backend candidate\n")
+        self.assertEqual(self.remote_log()[0], f"log: {DAY}")
 
     def test_date_follows_timezone(self):
         # 20:00 UTC on the 15th is 01:30 on the 16th in India.
@@ -73,24 +77,21 @@ class SinkLogTest(unittest.TestCase):
         self.log("First thing")
         self.log("Second thing")
 
-        inbox = self.sink / "inbox" / "2026-12-15.md"
-        self.assertEqual(inbox.read_text(), "- First thing\n- Second thing\n")
-        self.assertEqual(self.remote_log()[:2], ["log: 2026-12-15", "log: 2026-12-15"])
+        self.assertEqual(self.inbox.read_text(), "- First thing\n- Second thing\n")
+        self.assertEqual(self.remote_log()[:2], [f"log: {DAY}", f"log: {DAY}"])
 
     def test_appends_cleanly_to_file_edited_by_hand_without_trailing_newline(self):
-        inbox = self.sink / "inbox" / "2026-12-15.md"
-        inbox.parent.mkdir()
-        inbox.write_text("- Typed by hand")
+        self.inbox.parent.mkdir()
+        self.inbox.write_text("- Typed by hand")
 
         self.log("From the command")
 
-        self.assertEqual(inbox.read_text(), "- Typed by hand\n- From the command\n")
+        self.assertEqual(self.inbox.read_text(), "- Typed by hand\n- From the command\n")
 
     def test_multiline_text_becomes_one_bullet(self):
         self.log("Reviewed PR\n  for the billing team")
 
-        inbox = self.sink / "inbox" / "2026-12-15.md"
-        self.assertEqual(inbox.read_text(), "- Reviewed PR for the billing team\n")
+        self.assertEqual(self.inbox.read_text(), "- Reviewed PR for the billing team\n")
 
     def test_other_staged_changes_are_not_swept_into_the_commit(self):
         (self.sink / "notes.md").write_text("unrelated\n")
@@ -99,12 +100,12 @@ class SinkLogTest(unittest.TestCase):
         self.log("Something")
 
         committed = git(self.sink, "show", "--name-only", "--format=", "HEAD").split()
-        self.assertEqual(committed, ["inbox/2026-12-15.md"])
+        self.assertEqual(committed, [f"inbox/{DAY}.md"])
 
     def test_success_output_names_the_file_and_says_pushed(self):
         result = self.log("Something")
 
-        self.assertIn("inbox/2026-12-15.md", result.stdout)
+        self.assertIn(f"inbox/{DAY}.md", result.stdout)
         self.assertIn("pushed", result.stdout)
 
     def test_push_failure_keeps_local_commit_and_says_so(self):
@@ -113,7 +114,7 @@ class SinkLogTest(unittest.TestCase):
         result = self.log("Offline work")
 
         self.assertEqual(result.returncode, 3)
-        self.assertEqual(git(self.sink, "log", "-1", "--format=%s"), "log: 2026-12-15\n")
+        self.assertEqual(git(self.sink, "log", "-1", "--format=%s"), f"log: {DAY}\n")
         self.assertIn("not pushed", result.stdout)
 
     def test_branch_without_upstream_is_pushed_to_origin(self):
@@ -122,25 +123,19 @@ class SinkLogTest(unittest.TestCase):
         result = self.log("On a new branch")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(git(self.remote, "log", "-1", "--format=%s", "fresh"), "log: 2026-12-15\n")
+        self.assertEqual(git(self.remote, "log", "-1", "--format=%s", "fresh"), f"log: {DAY}\n")
 
     def test_sink_that_is_not_a_git_repo_is_refused_and_nothing_written(self):
         plain = self.tmp / "plain"
         plain.mkdir()
 
-        result = subprocess.run(
-            [str(SINK_CMD), "log", "--sink", str(plain), "--tz", "UTC", "Something"],
-            env={**os.environ, **GIT_ENV},
-            capture_output=True,
-            text=True,
-        )
+        result = self.log("Something", sink=plain)
 
         self.assertEqual(result.returncode, 2)
         self.assertIn("not a git repo", result.stderr)
         self.assertFalse((plain / "inbox").exists())
 
     def test_refused_commit_leaves_inbox_as_it_was(self):
-        inbox = self.sink / "inbox" / "2026-12-15.md"
         self.log("Already there")
         hook = self.sink / ".git" / "hooks" / "pre-commit"
         hook.write_text("#!/bin/sh\nexit 1\n")
@@ -149,8 +144,52 @@ class SinkLogTest(unittest.TestCase):
         result = self.log("Should not stick")
 
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(inbox.read_text(), "- Already there\n")
+        self.assertEqual(self.inbox.read_text(), "- Already there\n")
         self.assertEqual(git(self.sink, "status", "--porcelain"), "")
+
+    def test_subfolder_of_another_repo_is_refused_as_sink(self):
+        sub = self.sink / "not-the-sink"
+        sub.mkdir()
+
+        result = self.log("Something", sink=sub)
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not the top of a git repo", result.stderr)
+        self.assertFalse((sub / "inbox").exists())
+
+    def test_text_that_looks_like_an_option_is_logged_after_double_dash(self):
+        result = self.log("--", "-h is what I typed")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.inbox.read_text(), "- -h is what I typed\n")
+
+    def test_refused_commit_keeps_hand_edits_staged(self):
+        self.log("Already there")
+        self.inbox.write_text("- Already there\n- Typed by hand\n")
+        git(self.sink, "add", str(self.inbox))
+        hook = self.sink / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+
+        self.log("Should not stick")
+
+        self.assertEqual(self.inbox.read_text(), "- Already there\n- Typed by hand\n")
+        self.assertEqual(git(self.sink, "status", "--porcelain"), f"M  inbox/{DAY}.md\n")
+
+    def test_clock_override_without_offset_is_refused(self):
+        result = self.log("Something", now="2026-12-15T10:00:00")
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("WORKLOG_NOW", result.stderr)
+
+    def test_unexpected_failure_gets_its_own_exit_code(self):
+        self.inbox.parent.mkdir()
+        self.inbox.mkdir()  # a directory where the file should be
+
+        result = self.log("Something")
+
+        self.assertEqual(result.returncode, 4)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_empty_text_is_refused(self):
         result = self.log("   ")

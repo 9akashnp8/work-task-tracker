@@ -1,10 +1,11 @@
 """Commands that write to the sink repo, commit and push.
 
-Exit codes:
+Exit codes (see ExitCode):
   0  written, committed and pushed
-  1  git refused the commit (the file is left as it was)
-  2  bad input: sink is not a git repo, empty text, unknown timezone
+  1  git refused the commit; the file and the index are as they were
+  2  bad input: sink is not a git repo root, empty text, unknown timezone
   3  committed locally, but the push failed
+  4  unexpected error; check the sink by hand
 """
 
 import argparse
@@ -12,16 +13,35 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from enum import IntEnum
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+class ExitCode(IntEnum):
+    OK = 0
+    COMMIT_REFUSED = 1
+    BAD_INPUT = 2
+    NOT_PUSHED = 3
+    UNEXPECTED = 4
 
 
 class UsageError(Exception):
     pass
 
 
+# Never wait on a credential prompt: the caller is usually Claude's Bash tool.
+GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+
 def git(sink, *args):
-    return subprocess.run(["git", "-C", str(sink), *args], capture_output=True, text=True)
+    return subprocess.run(
+        ["git", "-C", str(sink), *args],
+        env=GIT_ENV,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
 
 
 def resolve_tz(tz_name):
@@ -33,19 +53,35 @@ def resolve_tz(tz_name):
         raise UsageError(f"unknown timezone: {tz_name}")
 
 
-def today(tz_name):
-    """Today's date in tz_name. WORKLOG_NOW (ISO 8601 with offset) overrides the clock."""
-    tz = resolve_tz(tz_name)
+def now_utc():
+    """The current time. WORKLOG_NOW (ISO 8601 with an offset) overrides the clock, for tests."""
     override = os.environ.get("WORKLOG_NOW")
-    now = datetime.fromisoformat(override) if override else datetime.now(timezone.utc)
-    return now.astimezone(tz).date().isoformat()
+    if not override:
+        return datetime.now(timezone.utc)
+    try:
+        moment = datetime.fromisoformat(override)
+    except ValueError:
+        moment = None
+    if moment is None or moment.tzinfo is None:
+        raise UsageError(f"WORKLOG_NOW must be ISO 8601 with an offset, got: {override}")
+    return moment
 
 
-def open_sink(sink_arg):
+def today(tz_name):
+    """Today's date as YYYY-MM-DD in tz_name ('local' for this machine's timezone)."""
+    return now_utc().astimezone(resolve_tz(tz_name)).date().isoformat()
+
+
+def require_sink_root(sink_arg):
+    """Return the sink path, refusing anything that isn't the top folder of a git repo."""
     sink = Path(sink_arg).expanduser()
-    top = git(sink, "rev-parse", "--show-toplevel") if sink.is_dir() else None
-    if top is None or top.returncode != 0:
+    if not sink.is_dir():
         raise UsageError(f"sink is not a git repo: {sink}")
+    toplevel = git(sink, "rev-parse", "--show-toplevel")
+    if toplevel.returncode != 0:
+        raise UsageError(f"sink is not a git repo: {sink}")
+    if Path(toplevel.stdout.strip()).resolve() != sink.resolve():
+        raise UsageError(f"sink is not the top of a git repo: {sink} is inside {toplevel.stdout.strip()}")
     return sink
 
 
@@ -56,41 +92,52 @@ def push(sink):
     return None if result.returncode == 0 else result.stderr.strip()
 
 
-def append_and_commit(sink, rel, line, message):
-    """Append `line` to sink/rel, commit only that file, push. Returns an exit code."""
-    path = sink / rel
-    existed = path.exists()
-    before = path.read_text() if existed else ""
-    prefix = "\n" if before and not before.endswith("\n") else ""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"{before}{prefix}{line}\n")
+def append_commit_push(sink, rel_path, line, message):
+    """Append `line` to sink/rel_path, commit only that file, push. Returns an ExitCode.
 
-    git(sink, "add", rel)
-    commit = git(sink, "commit", "-m", message, "--", rel)
+    The commit takes the file straight from the working tree (`git commit --only`), so
+    other staged changes stay out of it, and a refused commit leaves the index alone.
+    """
+    path = sink / rel_path
+    is_new = not path.exists()
+    before = "" if is_new else path.read_text(encoding="utf-8")
+    separator = "\n" if before and not before.endswith("\n") else ""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{before}{separator}{line}\n", encoding="utf-8")
+
+    tracked = git(sink, "ls-files", "--error-unmatch", "--", rel_path).returncode == 0
+    if not tracked:
+        git(sink, "add", "--intent-to-add", "--", rel_path)
+    commit = git(sink, "commit", "--only", "-m", message, "--", rel_path)
     if commit.returncode != 0:
-        git(sink, "reset", "--quiet", "--", rel)
-        if existed:
-            path.write_text(before)
+        if tracked:
+            path.write_text(before, encoding="utf-8")
         else:
-            path.unlink()
-        print(f"git commit failed, nothing saved:\n{commit.stderr.strip()}", file=sys.stderr)
-        return 1
+            git(sink, "rm", "--cached", "--quiet", "--", rel_path)
+            if is_new:
+                path.unlink()
+            else:
+                path.write_text(before, encoding="utf-8")
+        details = "\n".join(s for s in (commit.stdout.strip(), commit.stderr.strip()) if s)
+        print(f"git commit failed, nothing saved:\n{details or '(git gave no reason; a commit hook may have refused it)'}",
+              file=sys.stderr)
+        return ExitCode.COMMIT_REFUSED
 
     error = push(sink)
     if error:
-        print(f"Added to {rel} and committed, but not pushed:\n{error}")
-        return 3
-    print(f"Added to {rel}, committed and pushed.")
-    return 0
+        print(f"Added to {rel_path} and committed, but not pushed:\n{error}")
+        return ExitCode.NOT_PUSHED
+    print(f"Added to {rel_path}, committed and pushed.")
+    return ExitCode.OK
 
 
 def cmd_log(args):
-    sink = open_sink(args.sink)
+    sink = require_sink_root(args.sink)
     text = " ".join(args.text.split())
     if not text:
         raise UsageError("nothing to log: text is empty")
     day = today(args.tz)
-    return append_and_commit(sink, f"inbox/{day}.md", f"- {text}", f"log: {day}")
+    return append_commit_push(sink, f"inbox/{day}.md", f"- {text}", f"log: {day}")
 
 
 def main(argv):
@@ -101,7 +148,7 @@ def main(argv):
     log = sub.add_parser("log", help="add a bullet to today's inbox file")
     log.add_argument("--sink", required=True, help="path to the sink git repo")
     log.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
-    log.add_argument("text")
+    log.add_argument("text", help="the entry; put -- before it if it may start with '-'")
     log.set_defaults(run=cmd_log)
 
     args = parser.parse_args(argv)
@@ -109,4 +156,7 @@ def main(argv):
         return args.run(args)
     except UsageError as e:
         print(f"worklog-sink: {e}", file=sys.stderr)
-        return 2
+        return ExitCode.BAD_INPUT
+    except Exception as e:  # noqa: BLE001 - the caller needs a clean message, not a traceback
+        print(f"worklog-sink: unexpected error: {e!r}", file=sys.stderr)
+        return ExitCode.UNEXPECTED

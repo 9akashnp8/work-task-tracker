@@ -70,7 +70,7 @@ Skills are the current way to add commands. The docs say "Custom commands have b
 
 ### Configuration: `userConfig`
 
-Claude Code prompts for these when the plugin is enabled and stores them in my `settings.json` under `pluginConfigs`. No hand-written config file.
+Claude Code stores these in my `settings.json` under `pluginConfigs`. No hand-written config file. The docs say Claude Code asks for them when the plugin is enabled. Installing from the command line (`claude plugin install`) doesn't ask: it says the options are unset and to run `/plugin configure`.
 
 | Key | Type | Required | Example |
 |---|---|---|---|
@@ -80,7 +80,7 @@ Claude Code prompts for these when the plugin is enabled and stores them in my `
 | `timezone` | string | no, default `local` | `Asia/Kolkata` |
 | `project_aliases` | string, `path=Name` pairs separated by `;` | no, default `none` | `~/work/acme-bff=Acme Checkout BFF` |
 
-Lists are plain comma-separated strings, not `multiple: true`. The docs don't say how an array value appears when substituted into a skill, so I'm not relying on it. The docs also don't say what an unset optional key turns into, so every optional key has a default, and `none` means no aliases.
+Lists are plain comma-separated strings, not `multiple: true`. The docs don't say how an array value appears when substituted into a skill, so I'm not relying on it. The docs also don't say what an unset key turns into. In practice it stays as the literal text `${user_config.sink_path}`, so every optional key has a default (`none` means no aliases), and skills stop with a "run `/plugin configure`" message when a required value is still a placeholder.
 
 Skills pass these values to `worklog-digest` as command-line flags, using `${user_config.KEY}` substitution in the skill text. Claude Code substitutes non-sensitive values in skill content, and none of these are sensitive.
 
@@ -207,7 +207,7 @@ There are no item IDs. Claude matches work to items by meaning, and I confirm ev
 
 Appends a bullet to `inbox/<today>.md`, commits (`log: 2026-12-15`), pushes. No review step, since I typed it.
 
-The skill has Claude run `worklog-sink log --sink ... --tz ... '<text>'` and report the result. All the file and git work happens in `worklog-sink`, which `/worklog:todo` and `/worklog:plan` reuse. It commits only the file it changed, so other staged changes in the sink stay out of the commit. Exit codes: 0 pushed, 1 git refused the commit (file left as it was), 2 bad input, 3 committed but not pushed. `WORKLOG_NOW` overrides the clock for tests.
+The skill has Claude run `worklog-sink log --sink ... --tz ... '<text>'` and report the result. All the file and git work happens in `worklog-sink`, which `/worklog:todo` and `/worklog:plan` reuse. It commits only the file it changed, so other staged changes in the sink stay out of the commit. It refuses a sink path that isn't the top folder of a git repo, so a wrong path inside some other repo can't commit there. It never waits on a git credential prompt. Exit codes: 0 pushed, 1 git refused the commit (file and index left as they were), 2 bad input, 3 committed but not pushed, 4 unexpected error. `WORKLOG_NOW` (ISO 8601 with an offset) overrides the clock for tests.
 
 ## `/worklog:todo <text>`
 
