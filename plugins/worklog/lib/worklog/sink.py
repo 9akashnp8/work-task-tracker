@@ -14,8 +14,11 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
+from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from worklog import open_items
 
 
 class ExitCode(IntEnum):
@@ -98,67 +101,40 @@ def push(sink):
     return None if result.returncode == 0 else result.stderr.strip()
 
 
-def append_line(line):
-    """A change that adds `line` at the end of the file."""
-    def change(text):
-        separator = "\n" if text and not text.endswith("\n") else ""
-        return f"{text}{separator}{line}\n"
-    return change
-
-
-OPEN_ITEMS = "open-items.md"
-ACTION_ITEMS = "## Action items"
-PLANNED = "## Planned"
-
-
-def add_to_section(heading, line):
-    """A change that adds `line` after the last list item under `heading` in open-items.md.
-
-    With no items under the heading yet, the line goes right below it. Creates the file
-    with both sections if it's empty, and adds the heading at the end if it's missing.
-    Everything else in the file, notes included, stays where it was.
-    """
-    def change(text):
-        lines = text.splitlines() if text.strip() else [ACTION_ITEMS, "", PLANNED]
-        start = next((i for i, l in enumerate(lines) if l.strip().lower() == heading.lower()), None)
-        if start is None:
-            while lines and not lines[-1].strip():
-                lines.pop()
-            lines += ["", heading, line] if lines else [heading, line]
-        else:
-            end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-            items = [i for i in range(start + 1, end) if lines[i].lstrip().startswith(("- ", "* "))]
-            lines.insert(items[-1] + 1 if items else start + 1, line)
-        return "\n".join(lines) + "\n"
-    return change
+def append_line(text, line):
+    """Return `text` with `line` added at the end."""
+    separator = "\n" if text and not text.endswith("\n") else ""
+    return f"{text}{separator}{line}\n"
 
 
 def change_commit_push(sink, rel_path, change, message):
     """Rewrite sink/rel_path with change(old_text), commit only that file, push.
 
-    Returns an ExitCode. The commit takes the file straight from the working tree
-    (`git commit --only`), so other staged changes stay out of it, and a refused
-    commit leaves the index alone.
+    `change` gets and returns text with "\n" line endings; a file that used CRLF is
+    written back with CRLF. Returns an ExitCode. The commit takes the file straight from
+    the working tree (`git commit --only`), so other staged changes stay out of it, and
+    a refused commit leaves the file byte-for-byte and the index as they were.
     """
     path = sink / rel_path
     is_new = not path.exists()
-    before = "" if is_new else path.read_text(encoding="utf-8")
+    original = b"" if is_new else path.read_bytes()
+    text = original.decode("utf-8")
+    eol = "\r\n" if "\r\n" in text else "\n"
+    changed = change(text.replace("\r\n", "\n"))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(change(before), encoding="utf-8")
+    path.write_bytes(changed.replace("\n", eol).encode("utf-8"))
 
     tracked = git(sink, "ls-files", "--error-unmatch", "--", rel_path).returncode == 0
     if not tracked:
         git(sink, "add", "--intent-to-add", "--", rel_path)
     commit = git(sink, "commit", "--only", "-m", message, "--", rel_path)
     if commit.returncode != 0:
-        if tracked:
-            path.write_text(before, encoding="utf-8")
-        else:
+        if not tracked:
             git(sink, "rm", "--cached", "--quiet", "--", rel_path)
-            if is_new:
-                path.unlink()
-            else:
-                path.write_text(before, encoding="utf-8")
+        if is_new:
+            path.unlink()
+        else:
+            path.write_bytes(original)
         details = "\n".join(s for s in (commit.stdout.strip(), commit.stderr.strip()) if s)
         print(f"git commit failed, nothing saved:\n{details or '(git gave no reason; a commit hook may have refused it)'}",
               file=sys.stderr)
@@ -180,28 +156,29 @@ def entry_text(raw):
     return text
 
 
+def prepare(args):
+    """Check the inputs every command shares. Returns (sink, text, today's date)."""
+    return require_sink_root(args.sink), entry_text(args.text), today(args.tz)
+
+
 def cmd_log(args):
-    sink = require_sink_root(args.sink)
-    text = entry_text(args.text)
-    day = today(args.tz).isoformat()
-    return change_commit_push(sink, f"inbox/{day}.md", append_line(f"- {text}"), f"log: {day}")
+    sink, text, day = prepare(args)
+    line = f"- {text}"
+    return change_commit_push(sink, f"inbox/{day}.md", partial(append_line, line=line), f"log: {day}")
 
 
 def cmd_todo(args):
-    sink = require_sink_root(args.sink)
-    text = entry_text(args.text)
-    day = today(args.tz).isoformat()
-    line = f"- [ ] {text} (added {day})"
-    return change_commit_push(sink, OPEN_ITEMS, add_to_section(ACTION_ITEMS, line), f"todo: {day}")
+    sink, text, day = prepare(args)
+    line = open_items.todo_line(text, day)
+    add = partial(open_items.add_item, section=open_items.Section.ACTION_ITEMS, line=line)
+    return change_commit_push(sink, open_items.FILE, add, f"todo: {day}")
 
 
 def cmd_plan(args):
-    sink = require_sink_root(args.sink)
-    text = entry_text(args.text)
-    day = today(args.tz)
-    week = iso_week(day + timedelta(days=7) if args.next_week else day)
-    line = f"- [ ] {text} (planned {day.isoformat()}, for {week})"
-    return change_commit_push(sink, OPEN_ITEMS, add_to_section(PLANNED, line), f"plan: {week}")
+    sink, text, day = prepare(args)
+    line = open_items.plan_line(text, day, iso_week(day + timedelta(days=7) if args.next_week else day))
+    add = partial(open_items.add_item, section=open_items.Section.PLANNED, line=line)
+    return change_commit_push(sink, open_items.FILE, add, f"plan: {day}")
 
 
 def add_common_args(parser):

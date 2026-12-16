@@ -10,9 +10,9 @@ Add one entry to today's work log inbox. The next `/worklog:daily-log` folds it 
 
 The entry text is everything after the command:
 
-<entry>
+<text>
 $ARGUMENTS
-</entry>
+</text>
 
 If the entry is empty, ask what to log and stop. Don't make one up.
 

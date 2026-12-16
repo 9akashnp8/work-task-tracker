@@ -10,9 +10,9 @@ Add one action item to `open-items.md` in the work log sink. It shows up under A
 
 The item text is everything after the command:
 
-<item>
+<text>
 $ARGUMENTS
-</item>
+</text>
 
 If the item is empty, ask what to add and stop. Don't make one up.
 

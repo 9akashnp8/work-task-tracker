@@ -10,9 +10,9 @@ Add one planned item to `open-items.md` in the work log sink, for the current IS
 
 Everything after the command:
 
-<input>
+<text>
 $ARGUMENTS
-</input>
+</text>
 
 If the input contains `--next-week` as a separate word, at the start or the end, take it out: the item is for next week. Everything else is the item text.
 

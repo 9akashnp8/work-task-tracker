@@ -237,9 +237,16 @@ Adds `- [ ] <text> (added <today>)` under Action items in `open-items.md`. Commi
 
 ## `/worklog:plan <text> [--next-week]`
 
-Adds `- [ ] <text> (planned <today>, for <ISO week>)` under Planned, for the current ISO week or the next one with `--next-week`. Commits (`plan: 2026-W52`) and pushes. Weeks are ISO weeks with the ISO year, so 2026-12-31 is in 2026-W53 and the week after is 2027-W01.
+Adds `- [ ] <text> (planned <today>, for <ISO week>)` under Planned, for the current ISO week or the next one with `--next-week`. Commits (`plan: 2026-12-15`, dated like every other commit except the weekly report) and pushes. Weeks are ISO weeks with the ISO year, so 2026-12-31 is in 2026-W53 and the week after is 2027-W01.
 
-Both run `worklog-sink todo` or `worklog-sink plan`, with the same exit codes as `log`. The first use creates `open-items.md` with both headings. A new item goes right after the last list item under its heading, or right below the heading if there are none yet, so notes I keep in the file stay where they are. If a heading is missing, it's added at the end of the file.
+Both run `worklog-sink todo` or `worklog-sink plan`, with the same exit codes as `log`. The file format lives in one module, `lib/worklog/open_items.py`, which the daily log and weekly report will extend to tick and clear items. Since I edit the file by hand, the rules for adding an item are forgiving:
+
+- The first use creates `open-items.md` with both headings.
+- A new item goes right after the last list item under its heading, including any indented continuation lines, or right below the heading if there are none yet. `-`, `*`, `+` and numbered lists all count. Notes I keep in the file stay where they are.
+- A section runs until the next `#` or `##` heading. `###` subheadings stay inside it.
+- Headings match regardless of case, a leading BOM or closing `#`s. Headings inside code fences don't count.
+- A missing Action items heading is added just before Planned. A missing Planned heading is added at the end.
+- A file with CRLF line endings keeps them, so a new item shows up in git as one added line.
 
 ## `/worklog:weekly-report [week]`
 
