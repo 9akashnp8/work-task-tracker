@@ -12,7 +12,7 @@ import argparse
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -68,8 +68,14 @@ def now_utc():
 
 
 def today(tz_name):
-    """Today's date as YYYY-MM-DD in tz_name ('local' for this machine's timezone)."""
-    return now_utc().astimezone(resolve_tz(tz_name)).date().isoformat()
+    """Today's date in tz_name ('local' for this machine's timezone)."""
+    return now_utc().astimezone(resolve_tz(tz_name)).date()
+
+
+def iso_week(day):
+    """The ISO week holding `day`, as YYYY-Www. The year is the ISO year, so 2027-01-01 is 2026-W53."""
+    year, week, _ = day.isocalendar()
+    return f"{year}-W{week:02d}"
 
 
 def require_sink_root(sink_arg):
@@ -92,18 +98,53 @@ def push(sink):
     return None if result.returncode == 0 else result.stderr.strip()
 
 
-def append_commit_push(sink, rel_path, line, message):
-    """Append `line` to sink/rel_path, commit only that file, push. Returns an ExitCode.
+def append_line(line):
+    """A change that adds `line` at the end of the file."""
+    def change(text):
+        separator = "\n" if text and not text.endswith("\n") else ""
+        return f"{text}{separator}{line}\n"
+    return change
 
-    The commit takes the file straight from the working tree (`git commit --only`), so
-    other staged changes stay out of it, and a refused commit leaves the index alone.
+
+OPEN_ITEMS = "open-items.md"
+ACTION_ITEMS = "## Action items"
+PLANNED = "## Planned"
+
+
+def add_to_section(heading, line):
+    """A change that adds `line` after the last list item under `heading` in open-items.md.
+
+    With no items under the heading yet, the line goes right below it. Creates the file
+    with both sections if it's empty, and adds the heading at the end if it's missing.
+    Everything else in the file, notes included, stays where it was.
+    """
+    def change(text):
+        lines = text.splitlines() if text.strip() else [ACTION_ITEMS, "", PLANNED]
+        start = next((i for i, l in enumerate(lines) if l.strip().lower() == heading.lower()), None)
+        if start is None:
+            while lines and not lines[-1].strip():
+                lines.pop()
+            lines += ["", heading, line] if lines else [heading, line]
+        else:
+            end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+            items = [i for i in range(start + 1, end) if lines[i].lstrip().startswith(("- ", "* "))]
+            lines.insert(items[-1] + 1 if items else start + 1, line)
+        return "\n".join(lines) + "\n"
+    return change
+
+
+def change_commit_push(sink, rel_path, change, message):
+    """Rewrite sink/rel_path with change(old_text), commit only that file, push.
+
+    Returns an ExitCode. The commit takes the file straight from the working tree
+    (`git commit --only`), so other staged changes stay out of it, and a refused
+    commit leaves the index alone.
     """
     path = sink / rel_path
     is_new = not path.exists()
     before = "" if is_new else path.read_text(encoding="utf-8")
-    separator = "\n" if before and not before.endswith("\n") else ""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"{before}{separator}{line}\n", encoding="utf-8")
+    path.write_text(change(before), encoding="utf-8")
 
     tracked = git(sink, "ls-files", "--error-unmatch", "--", rel_path).returncode == 0
     if not tracked:
@@ -131,13 +172,42 @@ def append_commit_push(sink, rel_path, line, message):
     return ExitCode.OK
 
 
+def entry_text(raw):
+    """The entry as one line, with runs of whitespace (newlines included) collapsed."""
+    text = " ".join(raw.split())
+    if not text:
+        raise UsageError("nothing to add: text is empty")
+    return text
+
+
 def cmd_log(args):
     sink = require_sink_root(args.sink)
-    text = " ".join(args.text.split())
-    if not text:
-        raise UsageError("nothing to log: text is empty")
+    text = entry_text(args.text)
+    day = today(args.tz).isoformat()
+    return change_commit_push(sink, f"inbox/{day}.md", append_line(f"- {text}"), f"log: {day}")
+
+
+def cmd_todo(args):
+    sink = require_sink_root(args.sink)
+    text = entry_text(args.text)
+    day = today(args.tz).isoformat()
+    line = f"- [ ] {text} (added {day})"
+    return change_commit_push(sink, OPEN_ITEMS, add_to_section(ACTION_ITEMS, line), f"todo: {day}")
+
+
+def cmd_plan(args):
+    sink = require_sink_root(args.sink)
+    text = entry_text(args.text)
     day = today(args.tz)
-    return append_commit_push(sink, f"inbox/{day}.md", f"- {text}", f"log: {day}")
+    week = iso_week(day + timedelta(days=7) if args.next_week else day)
+    line = f"- [ ] {text} (planned {day.isoformat()}, for {week})"
+    return change_commit_push(sink, OPEN_ITEMS, add_to_section(PLANNED, line), f"plan: {week}")
+
+
+def add_common_args(parser):
+    parser.add_argument("--sink", required=True, help="path to the sink git repo")
+    parser.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
+    parser.add_argument("text", help="the entry; put -- before it if it may start with '-'")
 
 
 def main(argv):
@@ -146,10 +216,17 @@ def main(argv):
     sub = parser.add_subparsers(dest="command", required=True)
 
     log = sub.add_parser("log", help="add a bullet to today's inbox file")
-    log.add_argument("--sink", required=True, help="path to the sink git repo")
-    log.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
-    log.add_argument("text", help="the entry; put -- before it if it may start with '-'")
+    add_common_args(log)
     log.set_defaults(run=cmd_log)
+
+    todo = sub.add_parser("todo", help="add an action item to open-items.md")
+    add_common_args(todo)
+    todo.set_defaults(run=cmd_todo)
+
+    plan = sub.add_parser("plan", help="add a planned item to open-items.md")
+    add_common_args(plan)
+    plan.add_argument("--next-week", action="store_true", help="plan it for next ISO week, not this one")
+    plan.set_defaults(run=cmd_plan)
 
     args = parser.parse_args(argv)
     try:

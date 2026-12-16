@@ -233,11 +233,13 @@ The skill has Claude run `worklog-sink log --sink ... --tz ... '<text>'` and rep
 
 ## `/worklog:todo <text>`
 
-Adds `- [ ] <text> (added <today>)` under Action items in `open-items.md`. Commits and pushes.
+Adds `- [ ] <text> (added <today>)` under Action items in `open-items.md`. Commits (`todo: 2026-12-15`) and pushes.
 
 ## `/worklog:plan <text> [--next-week]`
 
-Adds a planned item for the current ISO week, or the next one with `--next-week`. Commits and pushes.
+Adds `- [ ] <text> (planned <today>, for <ISO week>)` under Planned, for the current ISO week or the next one with `--next-week`. Commits (`plan: 2026-W52`) and pushes. Weeks are ISO weeks with the ISO year, so 2026-12-31 is in 2026-W53 and the week after is 2027-W01.
+
+Both run `worklog-sink todo` or `worklog-sink plan`, with the same exit codes as `log`. The first use creates `open-items.md` with both headings. A new item goes right after the last list item under its heading, or right below the heading if there are none yet, so notes I keep in the file stay where they are. If a heading is missing, it's added at the end of the file.
 
 ## `/worklog:weekly-report [week]`
 
