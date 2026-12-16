@@ -13,4 +13,8 @@
 - [ ] Prompts are cut to about 500 characters and replies to about 800
 - [ ] Projects are named by git repo folder, with aliases from `--aliases` applied
 - [ ] A day with no matching work prints an empty digest and exits 0. A line that can't be read is skipped, not fatal
+- [ ] Each line gets its project from its own `cwd`, because `cwd` can change inside a session
+- [ ] Slash commands read as `/name args`. `isMeta` lines, compact summaries and system text such as `<task-notification>` aren't prompts
+- [ ] A day that has a turn's reply but not its prompt (the midnight fixture on the 16th) still shows the reply, marked as continuing from the day before
+- [ ] Paths are compared the Windows way when the transcripts hold Windows paths: case-insensitive, `\` and `/` both accepted
 - [ ] Unit tests (standard library `unittest`) run against the ticket 01 fixtures and cover each point above

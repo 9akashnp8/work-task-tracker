@@ -8,10 +8,24 @@ This needs the user's machine, where the local sessions live. Either connect it 
 
 **Blocked by:** None (can start immediately)
 
-**Status:** needs-user-machine
+**Status:** done here; the Windows check is waiting on the user
 
-- [ ] On real sessions, `list_sessions()` and `get_session_messages()` were run, and the output shows whether messages carry timestamps, how tool calls (name, file path) appear, and how subagent messages are marked
-- [ ] Checked whether the SDK reads local files with no network call or API key, and which Python version it needs
-- [ ] The same facts were checked in the raw files: `timestamp`, `cwd`, `gitBranch`, `type`, `isSidechain`, `message.content` block types, and how a slash command shows up in a user message
-- [ ] The decision and its reasons are recorded in the spec, replacing the "decided by ticket 01" section
-- [ ] At least three trimmed fixture sessions are saved for tests, with no client secrets. Between them they cover: a normal session, one that crosses midnight, one that uses a subagent, and one that only ran a `/worklog:` command
+- [x] On real sessions, `list_sessions()` and `get_session_messages()` were run, and the output shows whether messages carry timestamps, how tool calls (name, file path) appear, and how subagent messages are marked
+- [x] Checked whether the SDK reads local files with no network call or API key, and which Python version it needs
+- [x] The same facts were checked in the raw files: `timestamp`, `cwd`, `gitBranch`, `type`, `isSidechain`, `message.content` block types, and how a slash command shows up in a user message
+- [x] The decision and its reasons are recorded in the spec, replacing the "decided by ticket 01" section
+- [x] At least three trimmed fixture sessions are saved for tests, with no client secrets. Between them they cover: a normal session, one that crosses midnight, one that uses a subagent, and one that only ran a `/worklog:` command
+
+## Outcome
+
+Raw transcript files, not the Agent SDK. The reasons and the format notes are in `docs/spec.md` under "Reading sessions".
+
+The user's computer couldn't be attached (Windows computers can't be used from cloud sessions on this account), so this was done against sessions in the cloud container, Claude Code 2.1.347 and 2.1.348. The fixtures come from fresh sessions recorded for the purpose, not the user's work.
+
+Still to do on the user's machine: run `python scripts/probe_sessions.py` and compare the output with the notes in the spec. If the keys match, nothing changes.
+
+The user's machine is Windows. That raises issues for later tickets:
+
+- `bin/` scripts are extensionless Python with `#!/usr/bin/env python3`. Claude Code's Bash tool on Windows runs Git Bash, where `python3` often isn't on PATH, or is the Microsoft Store stub. Ticket 10.
+- Python on Windows has no timezone database, so `ZoneInfo("Asia/Kolkata")` fails unless `tzdata` is installed. `local` still works. Ticket 10.
+- Transcript `cwd` values will be Windows paths (`C:\Users\...`), and include globs must match them case-insensitively. Ticket 04 has to handle this.

@@ -118,16 +118,35 @@ worklog-digest --date 2026-12-15 --sink PATH --include GLOBS --emails EMAILS [--
 
 It prints a Markdown digest to stdout, one section per project. Exit code 0 with an empty digest means no work was found for that day.
 
-### Reading sessions: decided by ticket 01
+### Reading sessions: the raw transcript files
 
-The docs say the transcript format "is internal to Claude Code and changes between versions", and point to the Agent SDK instead. There are two candidates:
+Decided in ticket 01 by checking both options against real sessions written by Claude Code 2.1.347 and 2.1.348.
 
-- Agent SDK (`pip install claude-agent-sdk`): `list_sessions()` returns each session's `cwd`, `created_at`, `last_modified` and `git_branch`. `get_session_messages()` returns messages with an untyped `message` field. The docs don't say whether messages carry timestamps or how tool calls are shaped.
-- Raw files at `~/.claude/projects/<encoded-path>/<session-id>.jsonl`. Every line has `timestamp`, `cwd`, `gitBranch`, `type`, `isSidechain` and `message.content`. No dependencies, but the format can change without notice.
+The Agent SDK (`claude-agent-sdk` 0.2.195) lost on three counts:
 
-Per-message timestamps are the deciding fact. Without them a session that runs past midnight can't be split between two days. If the SDK provides them, the SDK wins. Otherwise the raw files win.
+- `get_session_messages()` returns each message as `{role, content}` only. No timestamp and no `cwd`, so a session can't be split at midnight or by project folder.
+- It deliberately stops at compaction: messages before a `/compact` are dropped. A work log needs the whole day.
+- It's a 301 MB install, because it bundles a copy of the CLI, and it pulls in `mcp`, `jsonschema` and `anyio`. The digest needs only the standard library.
 
-Either way, exactly one module reads sessions and turns them into plain records (time, cwd, branch, role, text, files edited). The rest of the digest only sees those records, so a format change touches one file.
+It reads the same files directly, with no CLI process or network call, so it doesn't have data the files lack. One thing it does that we skip: it follows only the final branch of a conversation, dropping prompts that were edited or rewound. Rewound work may still have changed files, so the digest keeps it.
+
+The docs warn the raw format "changes between versions". `scripts/probe_sessions.py` prints the shape of the transcripts on any machine (counts of line types, keys and block types, never content), so a new Claude Code version can be checked in a minute. Exactly one module reads the files and turns them into plain records (time, cwd, branch, role, text, files edited). The rest of the digest only sees those records, so a format change touches one file.
+
+What the files look like (2.1.348):
+
+- Sessions live at `~/.claude/projects/<encoded cwd>/<session-id>.jsonl`. Read only that level.
+- Subagents get their own files at `<session-id>/subagents/agent-<id>.jsonl`, with `isSidechain: true` on every line. Reading only the top level skips them. Skip any `isSidechain: true` line as well, in case that changes.
+- Only lines with `type` `user` or `assistant` matter. There are about a dozen other types (`attachment`, `system`, `queue-operation`, `cost-state`, `mode` and more). Ignore unknown types.
+- Every `user` and `assistant` line has `timestamp` (ISO 8601 UTC, ending in `Z`), `cwd`, `gitBranch` and `sessionId`.
+- `cwd` can change inside one session, when Claude `cd`s somewhere. Assign each line to a project by its own `cwd`, mapped to that folder's git repo.
+- One assistant reply is split over several lines (one per content block) that share `message.id`. Block types: `text`, `tool_use`, `thinking`.
+- User `message.content` is a string or a list of `text` and `tool_result` blocks. A line holding only `tool_result` blocks isn't a prompt.
+- Lines with `isMeta: true` aren't prompts. They hold skill bodies ("Base directory for this skill: ..."), hook output and messages from other agents. Skip them, and skip `isCompactSummary: true` lines, which repeat earlier work.
+- Some non-meta user text isn't a prompt either: text starting with `<task-notification>`, `<local-command-stdout>` or `<local-command-caveat>`.
+- A slash command looks like `<command-message>worklog:log</command-message>\n<command-name>/worklog:log</command-name>\n<command-args>...</command-args>`. Read it as the prompt `/worklog:log ...`. A built-in command with no Claude turn, such as `/autocompact`, has a `<command-name>` and nothing after it.
+- `Edit` and `Write` tool calls have `input.file_path`.
+
+Test data lives in `tests/fixtures/projects/`, laid out like the real folder. See `tests/fixtures/README.md`.
 
 ### What goes in the digest
 
@@ -273,5 +292,6 @@ The tickets live in `.scratch/worklog/issues/`. Each lists the tickets that bloc
 7. Daily log updates open items, plus Challenges.
 8. `/worklog:weekly-report`.
 9. `/worklog:doctor` and README.
+10. Run on Windows.
 
 After two weeks of real use, decide on storage, PowerPoint output, the mod button and the OKR work.
