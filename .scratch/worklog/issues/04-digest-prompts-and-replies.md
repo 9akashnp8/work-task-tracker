@@ -1,0 +1,16 @@
+# 04: Digest: prompts and replies for one day
+
+**What to build:** `worklog-digest --date <day>` prints a Markdown digest. For each project it lists my prompts and Claude's final reply per turn, for that calendar day only. It reads sessions the way ticket 01 decided, through a single session-reading module. The command is on Claude's PATH when the plugin is enabled.
+
+**Blocked by:** 01, 02
+
+**Status:** ready-for-agent
+
+- [ ] Only one module knows the session format. It returns plain records (time, cwd, branch, role, text, files edited), and everything else works from those records
+- [ ] Only sessions whose `cwd` matches an `include` glob appear. The sink repo and turns that only ran a `/worklog:` command are skipped
+- [ ] Subagent messages, tool output and thinking are left out
+- [ ] Day boundaries follow `--tz`. A session that crosses midnight contributes to both days
+- [ ] Prompts are cut to about 500 characters and replies to about 800
+- [ ] Projects are named by git repo folder, with aliases from `--aliases` applied
+- [ ] A day with no matching work prints an empty digest and exits 0. A line that can't be read is skipped, not fatal
+- [ ] Unit tests (standard library `unittest`) run against the ticket 01 fixtures and cover each point above
