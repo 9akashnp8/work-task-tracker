@@ -10,7 +10,6 @@ import argparse
 import fnmatch
 import os
 import re
-import subprocess
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -19,6 +18,7 @@ from pathlib import Path
 
 from worklog.clock import day_bounds, parse_day, resolve_tz, today
 from worklog.errors import ExitCode, UsageError
+from worklog.repo import find_repo, my_commits
 from worklog.sessions import Record, read_records
 
 PROMPT_LIMIT = 500
@@ -26,7 +26,13 @@ REPLY_LIMIT = 800
 OWN_COMMANDS = "/worklog:"
 # After these, the rest of the session is me reviewing a draft, not work.
 REVIEW_COMMANDS = ("/worklog:daily-log", "/worklog:weekly-report")
-GIT_TIMEOUT = 10  # seconds; a folder on a stalled network drive shouldn't hang the digest
+FILES_LIMIT = 20
+COMMIT_LIMIT = 120
+# PR, merge request and issue links: GitHub, GitLab, Bitbucket, Jira, Linear.
+LINK = re.compile(
+    r"https?://[^\s<>()\[\]{}\"'`]+?"
+    r"/(?:pull|issues|merge_requests|pull-requests|browse|issue)/(?:\d+|[A-Z][A-Z0-9]+-\d+)(?![\w-])"
+)
 
 
 # ---------------------------------------------------------------- paths
@@ -98,14 +104,30 @@ class Projects:
     def __init__(self, aliases):
         self.aliases = aliases
         self.keys = {}  # cwd -> project key (the folded repo folder)
+        self.tops = {}  # cwd -> normalised top folder of its checkout (the cwd itself outside git)
         self.spelling = {}  # project key -> repo folder as first seen
+        self.repos = {}  # project key -> the repo's main folder, or None outside git
+        self.gone = set()  # project keys whose folder no longer exists
 
     def key(self, cwd):
         if cwd not in self.keys:
-            root = normalise(repo_root(cwd) or cwd)
-            self.keys[cwd] = folded(root)
-            self.spelling.setdefault(self.keys[cwd], root)
+            repo = find_repo(cwd)
+            root = normalise(repo.root if repo else cwd)
+            key = folded(root)
+            self.keys[cwd], self.tops[cwd] = key, normalise(repo.top if repo else cwd)
+            self.spelling.setdefault(key, root)
+            self.repos.setdefault(key, repo.root if repo else None)
+            if repo is None and not os.path.isdir(cwd):
+                self.gone.add(key)
         return self.keys[cwd]
+
+    def relative(self, path, cwd):
+        """A file path relative to cwd's checkout, else to its project; None if outside both."""
+        path = normalise(path)
+        for base in (self.tops[cwd], self.spelling[self.key(cwd)]):
+            if is_inside(folded(path), folded(base)) and folded(path) != folded(base):
+                return path[len(base.rstrip("/")) + 1:]
+        return None
 
     def names(self, keys):
         """Display names for project keys: the alias, else the folder name. Folder names
@@ -129,40 +151,6 @@ class Projects:
 
 def tail(path, parts):
     return "/".join(path.split("/")[-parts:]) or path
-
-
-def repo_root(cwd):
-    """The main repo folder for cwd, so a worktree maps to the repo it came from.
-
-    A folder that's gone (a removed worktree, a deleted subfolder) is looked up from its
-    nearest existing parent. None outside git, or when git isn't available.
-    """
-    folder = existing_parent(cwd)
-    if folder is None:
-        return None
-    try:
-        result = subprocess.run(
-            ["git", "-C", folder, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    common = Path(result.stdout.strip())
-    return str(common.parent if common.name == ".git" else common)
-
-
-def existing_parent(cwd):
-    """cwd, or its nearest parent folder that exists. None for a path from another OS."""
-    if not os.path.isabs(cwd):
-        return None
-    path = Path(cwd)
-    while not path.is_dir():
-        if path.parent == path:
-            return None
-        path = path.parent
-    return str(path)
 
 
 # ---------------------------------------------------------------- turns
@@ -260,25 +248,68 @@ class Day:
 class Bullet:
     time: datetime
     lines: list
-    branches: set
 
 
-def build_digest(day, tz_name, include, sink, aliases, projects_dir):
-    """The digest for `day` (a date, or None for today) as Markdown; "" for a day with no work."""
+@dataclass
+class ProjectDay:
+    """Everything the digest says about one project on one day."""
+
+    bullets: list = field(default_factory=list)
+    branches: set = field(default_factory=set)
+    files: dict = field(default_factory=dict)  # used as an ordered set
+    links: dict = field(default_factory=dict)  # used as an ordered set
+    commits: list = field(default_factory=list)
+    commit_note: str = ""  # why commits weren't looked up, if they weren't
+
+    def add(self, todays, projects):
+        for record in todays:
+            if record.branch:
+                self.branches.add(record.branch)
+            for path in record.files:
+                relative = projects.relative(path, record.cwd)
+                if relative:
+                    self.files[relative] = None
+            for link in LINK.findall(record.text):
+                self.links[link] = None
+
+
+def build_digest(day, tz_name, include, sink, aliases, projects_dir, emails=""):
+    """The digest for `day` (a date, or None for today) as Markdown; "" for a day with no work.
+
+    `emails` (comma-separated) are my git author emails; without them no commits are listed.
+    """
     day = Day.of(day or today(tz_name), tz_name)
     scope = Scope(include, sink)
     projects = Projects(parse_aliases(aliases))
     if not Path(projects_dir).is_dir():
         raise UsageError(f"no Claude Code projects folder at {projects_dir}")
 
-    bullets = defaultdict(list)  # project key -> [Bullet]
+    found = defaultdict(ProjectDay)  # project key -> ProjectDay
     for turn in work_turns(build_turns(read_records(projects_dir, modified_since=day.start))):
         for key, records in records_by_project(turn, projects, scope).items():
             todays = [r for r in records if day.contains(r)]
             if todays:
-                bullets[key].append(render_turn(turn, todays, day))
+                found[key].bullets.append(render_turn(turn, todays, day))
+                found[key].add(todays, projects)
 
-    return render(day, projects.names(bullets), bullets)
+    my_emails = [e.strip() for e in emails.split(",") if e.strip()]
+    if my_emails:
+        for key, project in found.items():
+            add_commits(project, key, projects, my_emails, day)
+    return render(day, projects.names(found), found)
+
+
+def add_commits(project, key, projects, emails, day):
+    if key in projects.gone:
+        project.commit_note = "skipped, the folder no longer exists"
+    elif projects.repos[key] is None:
+        project.commit_note = "skipped, not a git repo"
+    else:
+        commits = my_commits(projects.repos[key], emails, day.start, day.end)
+        if commits is None:
+            project.commit_note = "skipped, git couldn't read the repo"
+        else:
+            project.commits = commits
 
 
 def records_by_project(turn, projects, scope):
@@ -298,8 +329,7 @@ def render_turn(turn, todays, day):
     if turn.prompt is not None:
         lines.append(f"  - Prompt: {shorten(turn.prompt.text, PROMPT_LIMIT)}")
     lines.append(f"  - Reply: {reply_for(turn, day)}")
-    branches = {r.branch for r in todays if r.branch}
-    return Bullet(todays[0].time, lines, branches)
+    return Bullet(todays[0].time, lines)
 
 
 def reply_for(turn, day):
@@ -326,19 +356,38 @@ def shorten(text, limit):
     return cut.rstrip() + " …"
 
 
-def render(day, names, bullets):
-    if not bullets:
+def render(day, names, found):
+    if not found:
         return ""
     out = [f"# Work digest for {day.date.isoformat()} ({day.tz_name})"]
-    for key in sorted(bullets, key=lambda k: names[k].lower()):
-        turns = sorted(bullets[key], key=lambda b: b.time)
-        branches = sorted(set().union(*(b.branches for b in turns)))
+    for key in sorted(found, key=lambda k: names[k].lower()):
+        project = found[key]
         out += ["", f"## {names[key]}", ""]
-        if branches:
-            out += [f"Branches: {', '.join(branches)}", ""]
-        for bullet in turns:
+        header = project_header(project, day)
+        if header:
+            out += header + [""]
+        for bullet in sorted(project.bullets, key=lambda b: b.time):
             out += bullet.lines
     return "\n".join(out) + "\n"
+
+
+def project_header(project, day):
+    lines = []
+    if project.branches:
+        lines.append(f"Branches: {', '.join(sorted(project.branches))}")
+    if project.commit_note:
+        lines.append(f"Commits: {project.commit_note}")
+    elif project.commits:
+        lines.append("Commits:")
+        lines += [f"- {c.time.astimezone(day.tz).strftime('%H:%M')} {shorten(c.subject, COMMIT_LIMIT)} "
+                  f"({c.short_hash})" for c in project.commits]
+    if project.files:
+        files = list(project.files)
+        more = f" and {len(files) - FILES_LIMIT} more" if len(files) > FILES_LIMIT else ""
+        lines.append(f"Files: {', '.join(files[:FILES_LIMIT])}{more}")
+    if project.links:
+        lines.append(f"Links: {', '.join(project.links)}")
+    return lines
 
 
 # ---------------------------------------------------------------- command
@@ -373,11 +422,12 @@ def main(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--date", type=iso_date, help="day to digest, YYYY-MM-DD (default: today)")
     parser.add_argument("--sink", required=True, help="the sink repo; sessions inside it are skipped")
+    parser.add_argument("--emails", default="", help="my git author emails, comma-separated")
     add_source_args(parser)
     args = parser.parse_args(argv)
     try:
         sys.stdout.write(build_digest(args.date, args.tz, args.include, args.sink, args.aliases,
-                                      args.projects_dir))
+                                      args.projects_dir, args.emails))
         return ExitCode.OK
     except UsageError as e:
         print(f"worklog-digest: {e}", file=sys.stderr)

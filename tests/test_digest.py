@@ -46,6 +46,7 @@ class FixtureDigestTest(unittest.TestCase):
             "## demo-api\n"
             "\n"
             "Branches: feat/greeting\n"
+            "Files: greet.py\n"
             "\n"
             "- 00:00, continuing a prompt from 2026-12-15\n"
             f"  - Prompt: {PROMPT}\n"
@@ -65,6 +66,7 @@ class FixtureDigestTest(unittest.TestCase):
             "## demo-api\n"
             "\n"
             "Branches: feat/greeting\n"
+            "Files: greet.py\n"
             "\n"
             "- 23:59\n"
             f"  - Prompt: {PROMPT}\n"
@@ -103,6 +105,22 @@ class FixtureDigestTest(unittest.TestCase):
 def entry(kind, text, cwd, time, session="s1", branch="main"):
     content = text if kind == "user" else [{"type": "text", "text": text}]
     return line(kind, content, timestamp=time, sessionId=session, cwd=cwd, gitBranch=branch)
+
+
+def edit(path, cwd, time, tool="Edit", text=""):
+    """An assistant line that edits `path` with `tool`, plus optional reply text."""
+    blocks = [{"type": "tool_use", "name": tool, "input": {"file_path": path}}]
+    if text:
+        blocks.append({"type": "text", "text": text})
+    return line("assistant", blocks, timestamp=time, cwd=cwd)
+
+
+def make_commit(repo, message, email, when):
+    env = {**os.environ, **GIT_ENV, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": when,
+           "GIT_COMMITTER_DATE": when}
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", message], cwd=repo, env=env, check=True)
+    return subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
 
 
 class SyntheticDigestTest(unittest.TestCase):
@@ -307,6 +325,132 @@ class SyntheticDigestTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("## src\n", result.stdout)
+
+    def test_files_edited_that_day_are_listed_relative_to_the_repo(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "Refactor the app", str(web), "2026-12-15T09:00:00Z"),
+            edit(f"{web}/app.py", str(web), "2026-12-15T09:01:00Z", tool="Write"),
+            edit(f"{web}/src/util.py", str(web / "src"), "2026-12-15T09:02:00Z", tool="MultiEdit"),
+            edit(f"{web}/app.py", str(web), "2026-12-15T09:03:00Z"),
+            edit("/etc/hosts", str(web), "2026-12-15T09:04:00Z", text="Done."),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("Files: app.py, src/util.py\n", out)
+        self.assertNotIn("hosts", out)
+
+    def test_files_edited_in_a_worktree_are_relative_to_that_worktree(self):
+        api = self.repo("api")
+        worktree = self.tmp / "work" / "api-feature"
+        git(api, "worktree", "add", "-q", "-b", "feature", str(worktree))
+        self.session(
+            entry("user", "Add the feature", str(worktree), "2026-12-15T09:00:00Z"),
+            edit(f"{worktree}/feature.py", str(worktree), "2026-12-15T09:01:00Z", text="Done."),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("## api\n", out)
+        self.assertIn("Files: feature.py\n", out)
+
+    def test_long_file_lists_are_cut(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "Touch everything", str(web), "2026-12-15T09:00:00Z"),
+            *(edit(f"{web}/f{i:02d}.py", str(web), f"2026-12-15T09:{i + 1:02d}:00Z") for i in range(25)),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("f19.py and 5 more\n", out)
+        self.assertNotIn("f20.py", out)
+
+    def test_pr_and_issue_links_from_prompts_and_replies_are_listed_once(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "Review https://gitlab.com/acme/web/-/merge_requests/7 please", str(web),
+                  "2026-12-15T09:00:00Z"),
+            entry("assistant", "Opened https://github.com/acme/web/pull/12 (fixes "
+                  "https://github.com/acme/web/issues/3). See https://github.com/acme/web/pull/12.",
+                  str(web), "2026-12-15T09:01:00Z"),
+            entry("assistant", "Docs at https://example.com/guide are unrelated.", str(web), "2026-12-15T09:02:00Z"),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("Links: https://gitlab.com/acme/web/-/merge_requests/7, "
+                      "https://github.com/acme/web/pull/12, https://github.com/acme/web/issues/3\n", out)
+        self.assertNotIn("Links: https://example.com", out)
+
+    def test_my_commits_that_day_are_listed_from_every_branch(self):
+        web = self.repo("web")
+        make_commit(web, "Yesterday's work", "me@example.com", "2026-12-14T16:00:00+00:00")
+        mine = make_commit(web, "Add login form", "me@example.com", "2026-12-15T10:15:00+00:00")
+        make_commit(web, "Someone else's work", "other@example.com", "2026-12-15T11:00:00+00:00")
+        git(web, "checkout", "-q", "-b", "feature")
+        by_hand = make_commit(web, "Fix typo by hand", "Me.Work@Example.com", "2026-12-15T18:30:00+00:00")
+        git(web, "checkout", "-q", "main")
+        self.session(
+            entry("user", "Build the login form", str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web), "2026-12-15T09:01:00Z"),
+        )
+
+        out = self.digest("--emails", "me@example.com, me.work@example.com").stdout
+
+        self.assertIn(f"Commits:\n- 10:15 Add login form ({mine})\n- 18:30 Fix typo by hand ({by_hand})\n", out)
+        self.assertNotIn("Someone else", out)
+        self.assertNotIn("Yesterday", out)
+
+    def test_commit_times_follow_the_timezone(self):
+        web = self.repo("web")
+        make_commit(web, "Late fix", "me@example.com", "2026-12-15T20:00:00+00:00")
+        self.session(
+            entry("user", "Late work", str(web), "2026-12-16T01:00:00+05:30"),
+            entry("assistant", "Done.", str(web), "2026-12-15T19:31:00Z"),
+        )
+
+        out = run_digest("--date", "2026-12-16", "--emails", "me@example.com", projects=self.projects,
+                         include=f"{self.tmp}/work/**", sink="/nowhere", tz="Asia/Kolkata").stdout
+
+        self.assertIn("- 01:30 Late fix (", out)
+
+    def test_folders_that_are_not_repos_or_are_gone_get_a_note_not_a_crash(self):
+        notes = self.tmp / "work" / "notes"
+        notes.mkdir(parents=True)
+        gone = self.tmp / "work" / "gone"
+        self.session(
+            entry("user", "Write notes", str(notes), "2026-12-15T09:00:00Z", branch=""),
+            entry("assistant", "Done.", str(notes), "2026-12-15T09:01:00Z", branch=""),
+            entry("user", "Old work", str(gone), "2026-12-15T10:00:00Z", branch=""),
+            entry("assistant", "Done.", str(gone), "2026-12-15T10:01:00Z", branch=""),
+        )
+
+        result = self.digest("--emails", "me@example.com")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("## notes\n\nCommits: skipped, not a git repo\n", result.stdout)
+        self.assertIn("## gone\n\nCommits: skipped, the folder no longer exists\n", result.stdout)
+
+    def test_no_commits_section_without_emails_or_without_commits(self):
+        web = self.repo("web")
+        empty = self.tmp / "work" / "empty"
+        empty.mkdir()
+        git(empty, "init", "-q", "-b", "main")
+        self.session(
+            entry("user", "Work", str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web), "2026-12-15T09:01:00Z"),
+            entry("user", "Start a repo", str(empty), "2026-12-15T10:00:00Z"),
+            entry("assistant", "Done.", str(empty), "2026-12-15T10:01:00Z"),
+        )
+
+        without = self.digest()
+        empty_repo = self.digest("--emails", "me@example.com")
+
+        self.assertNotIn("Commits", without.stdout)
+        self.assertEqual(empty_repo.returncode, 0, empty_repo.stderr)
+        self.assertNotIn("Commits", empty_repo.stdout)
 
     def test_long_prompts_and_replies_are_cut_at_a_word(self):
         web = self.repo("web")

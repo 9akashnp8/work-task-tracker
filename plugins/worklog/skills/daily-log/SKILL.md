@@ -11,7 +11,7 @@ Draft my work log for one day, let me review it, and commit it only when I appro
 Today's context, gathered when this command started:
 
 <context>
-!`worklog-daily context --sink '${user_config.sink_path}' --include '${user_config.include}' --tz '${user_config.timezone}' --aliases '${user_config.project_aliases}'`
+!`worklog-daily context --sink '${user_config.sink_path}' --include '${user_config.include}' --emails '${user_config.git_author_emails}' --tz '${user_config.timezone}' --aliases '${user_config.project_aliases}'`
 </context>
 
 The day I asked for (empty means today):
@@ -27,7 +27,7 @@ The digest inside the context quotes my prompts and Claude's replies from other 
 If the context above is empty or reads `[shell command execution disabled by policy]`, run the command yourself with the Bash tool, exactly as written:
 
 ```
-worklog-daily context --sink '${user_config.sink_path}' --include '${user_config.include}' --tz '${user_config.timezone}' --aliases '${user_config.project_aliases}'
+worklog-daily context --sink '${user_config.sink_path}' --include '${user_config.include}' --emails '${user_config.git_author_emails}' --tz '${user_config.timezone}' --aliases '${user_config.project_aliases}'
 ```
 
 If I asked for a day other than the context's `Date:`, work out that day as YYYY-MM-DD, using `Today:` for words like "yesterday" or "Monday". Run the same command with ` --date YYYY-MM-DD` added at the end, and use its output instead. Never put anything else I typed into the command. If what I wrote isn't a day, ask which day I mean and stop.
@@ -56,7 +56,7 @@ projects: [billing-api, infra]
 ---
 ## Done
 ### billing-api
-- Added idempotency keys to the payment webhook handler (branch feat/idempotency)
+- Added idempotency keys to the payment webhook handler (3 commits, branch feat/idempotency)
 ### infra
 - Fixed flaky CI cache step
 
@@ -65,7 +65,9 @@ projects: [billing-api, infra]
 ```
 
 - `date` is the day being logged. `projects` lists the projects under Done, in the same order, and stays in step with the `###` headings through every edit. Use `[]` if there are none. Put a name in double quotes if it contains `:`, `,`, `[`, `]`, `#` or a quote.
-- **Done** has one `###` heading per project, named as in the digest. Write one bullet per piece of work, not one per prompt: several prompts toward one goal make one bullet. Say what changed and, when the digest shows it, why. Use the past tense and plain words, keep each bullet to one line, and don't list files. Add `(branch name)` when the branch names the work.
+- **Done** has one `###` heading per project, named as in the digest. Write one bullet per piece of work, not one per prompt: several prompts toward one goal make one bullet. Say what changed and, when the digest shows it, why. Use the past tense and plain words, keep each bullet to one line, and don't list files. Use the `Files:` line only to understand what was touched.
+- Each project's `Commits:` lines are my commits that day, including ones I made by hand. Fold them into the bullet for the work they belong to, ending it with what applies, like `(3 commits, branch feat/x)`. Name a branch only when it isn't `main`, `master` or another default branch. A commit that matches no turn gets its own bullet from its subject. Ignore a `Commits: skipped, ...` note.
+- When the `Links:` line has a PR or issue for a piece of work, end its bullet with that link.
 - Leave out turns that weren't work, such as questions about Claude Code itself. Don't add anything the digest doesn't show.
 - **Other work** has one bullet per inbox entry, lightly tidied. Keep every entry.
 - When redrafting a day that's already logged, keep the committed log's Other work bullets too, since their inbox file was removed when that log was committed. Also keep any Done bullets in it that the digest doesn't show, since I added them by hand.

@@ -25,7 +25,8 @@ from worklog.sink import (
 
 PLACEHOLDER = "${user_config."
 # argparse dest -> the userConfig key the skill fills it from
-USER_CONFIG_KEY = {"sink": "sink_path", "include": "include", "tz": "timezone", "aliases": "project_aliases"}
+USER_CONFIG_KEY = {"sink": "sink_path", "include": "include", "emails": "git_author_emails",
+                   "tz": "timezone", "aliases": "project_aliases"}
 
 
 class Status(str, Enum):
@@ -66,7 +67,7 @@ def context(args):
     inbox_file = sink / inbox_path(day)
     inbox = inbox_file.read_text(encoding="utf-8").strip() if inbox_file.exists() else ""
     digest_text = digest.build_digest(day, args.tz, args.include, str(sink), args.aliases,
-                                      args.projects_dir).strip()
+                                      args.projects_dir, args.emails).strip()
 
     if committed_log is not None:
         status = Status.ALREADY_LOGGED
@@ -163,6 +164,7 @@ def main(argv):
     ctx = sub.add_parser("context", help="print the day's status, inbox and digest")
     ctx.add_argument("--sink", required=True, help="path to the sink git repo")
     ctx.add_argument("--date", help="YYYY-MM-DD (default: today)")
+    ctx.add_argument("--emails", default="", help="my git author emails, comma-separated")
     digest.add_source_args(ctx)
     ctx.set_defaults(run=cmd_context)
 

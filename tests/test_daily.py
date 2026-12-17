@@ -62,6 +62,12 @@ class DailyContextTest(DailyCase):
         self.assertIn(f"# Work digest for {WORK_DAY} (UTC)\n", out)
         self.assertIn("## demo-api\n", out)
 
+    def test_my_emails_reach_the_digest(self):
+        result = self.context("--date", WORK_DAY, "--emails", "me@example.com")
+
+        # The fixtures' folders don't exist here, so the digest says why it has no commits.
+        self.assertIn("Commits: skipped, the folder no longer exists\n", result.stdout)
+
     def test_date_defaults_to_today(self):
         result = self.context(now="2026-12-16T12:00:00+00:00")
 
@@ -130,12 +136,14 @@ class DailyContextTest(DailyCase):
         self.assertNotIn("Uncommitted draft", result.stdout)
 
     def test_unset_settings_say_not_configured_and_still_exit_0(self):
-        result = self.context(include="${user_config.include}", sink="${user_config.sink_path}")
+        result = self.context("--emails", "${user_config.git_author_emails}",
+                              include="${user_config.include}", sink="${user_config.sink_path}")
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Status: not-configured\n", result.stdout)
         self.assertIn("sink_path", result.stdout)
         self.assertIn("include", result.stdout)
+        self.assertIn("git_author_emails", result.stdout)
 
     def test_problems_are_reported_as_an_error_status_and_exit_0(self):
         for args, sink, expected in (

@@ -114,10 +114,10 @@ Weeks use ISO week numbers. The plugin commits and pushes to this repo. If the p
 Nothing runs in the background and there are no hooks. A `SessionEnd` hook would only get a share of a 1.5-second time limit anyway. `/worklog:daily-log` reads sessions at the moment I run it, which also makes backfill free for any day still on disk.
 
 ```
-worklog-digest --include GLOBS --sink PATH [--date 2026-12-15] [--tz TZ] [--aliases ALIASES] [--projects-dir DIR]
+worklog-digest --include GLOBS --sink PATH [--emails EMAILS] [--date 2026-12-15] [--tz TZ] [--aliases ALIASES] [--projects-dir DIR]
 ```
 
-`--date` defaults to today in `--tz`. `--projects-dir` defaults to `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`. Ticket 06 adds `--emails` for git commits.
+`--date` defaults to today in `--tz`. `--projects-dir` defaults to `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`. `--emails` takes my git author emails, comma-separated; without it no commits are listed.
 
 It prints a Markdown digest to stdout, one section per project and one bullet per turn (a prompt and Claude's final reply to it). It prints nothing, and exits 0, when there's no work that day. Exit 2 means bad input, including a projects folder that doesn't exist; 4 means an unexpected error. Output is always UTF-8, whatever the console's code page.
 
@@ -127,6 +127,10 @@ It prints a Markdown digest to stdout, one section per project and one bullet pe
 ## demo-api
 
 Branches: feat/greeting
+Commits:
+- 10:12 Add greet helper (a1b2c3d)
+Files: greet.py
+Links: https://github.com/acme/demo-api/pull/12
 
 - 00:00, continuing a prompt from 2026-12-15
   - Prompt: Create greet.py with a function greet(name) ...
@@ -197,10 +201,12 @@ For each project, for the given date:
 
 - My prompts, truncated to about 500 characters. Tool results are not prompts.
 - Claude's final reply per turn, meaning the last assistant text before the next prompt, truncated to about 800 characters.
-- Files edited by the `Edit`, `MultiEdit`, `Write` and `NotebookEdit` tools, relative to the repo root and deduplicated.
+- Files edited by the `Edit`, `MultiEdit`, `Write` and `NotebookEdit` tools, relative to the repo root and deduplicated. A file edited in a worktree is relative to that worktree. Files outside the project (`/etc/hosts`, a plan in `~/.claude`) are left out, and the list stops at 20 with "and N more". Files changed through Bash (`sed`, a script) aren't listed; commits cover them.
 - Branch names seen that day.
-- PR or issue URLs that appear in replies.
-- Commits by my author emails in that repo that day, from `git log`. This picks up commits I made by hand too.
+- PR, merge request and issue URLs (GitHub, GitLab, Bitbucket, Jira, Linear) that appear in replies, or in my prompts, since a PR I paste for review is work too. Each appears once.
+- Commits by my author emails in that repo that day, from `git log --all --no-merges`. This picks up commits I made by hand too, on any branch. Emails match without regard to case, and the day is judged by the author date in `--tz`. A project that isn't a git repo, or whose folder is gone, gets a `Commits: skipped, ...` note instead.
+
+The header lines come in this order: `Branches:`, `Commits:`, `Files:`, `Links:`. Each is left out when empty.
 
 The digest skips:
 
@@ -209,7 +215,10 @@ The digest skips:
 - subagent messages, since the parent session already covers that work
 - tool output, file contents, thinking
 
-Known gap: git commits get collected only for repos that had a Claude session that day. A day of hand-only commits in a repo with no session won't appear. Fine for v1.
+Known gaps:
+
+- Git commits get collected only for repos that had a Claude session that day. A day of hand-only commits in a repo with no session won't appear. Fine for v1.
+- `git log --since` stops at the first commit dated before the day, assuming history is in date order. A commit whose committer date is faked, or wrong from a skewed clock, can hide my commits made just before it.
 
 ## `/worklog:daily-log [date]`
 
