@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Gather what /worklog:daily-log needs, and commit the approved log. See `worklog-daily --help`."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from worklog.daily import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

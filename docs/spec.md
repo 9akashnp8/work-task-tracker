@@ -53,7 +53,8 @@ plugins/worklog/
   bin/
     worklog-sink            # Python 3: writes to the sink repo, commits, pushes
     worklog-digest          # Python 3: builds the day's digest
-  lib/worklog/              # Python modules behind both commands
+    worklog-daily           # Python 3: context for /worklog:daily-log, and its commit
+  lib/worklog/              # Python modules behind the commands
 tests/                      # python3 -m unittest discover -s tests
   fixtures/                 # trimmed real sessions
 docs/
@@ -66,7 +67,7 @@ Every skill sets `disable-model-invocation: true`. They all write to git, so onl
 
 Skills are the current way to add commands. The docs say "Custom commands have been merged into skills", and `commands/` survives only for older plugins.
 
-`worklog-sink` and `worklog-digest` live in `bin/` because Claude Code puts that folder on the Bash tool's `PATH`. `${CLAUDE_PLUGIN_ROOT}` is not set inside Bash commands Claude runs, so a script path built from it would break.
+`worklog-sink`, `worklog-digest` and `worklog-daily` live in `bin/` because Claude Code puts that folder on the Bash tool's `PATH`. It's on the `PATH` of `` !`...` `` injected commands too (checked with Claude Code 2.1.351). `${CLAUDE_PLUGIN_ROOT}` is not set inside Bash commands Claude runs, so a script path built from it would break.
 
 ### Configuration: `userConfig`
 
@@ -82,7 +83,7 @@ Claude Code stores these in my `settings.json` under `pluginConfigs`. No hand-wr
 
 Lists are plain comma-separated strings, not `multiple: true`. The docs don't say how an array value appears when substituted into a skill, so I'm not relying on it. The docs also don't say what an unset key turns into. In practice it stays as the literal text `${user_config.sink_path}`, so every optional key has a default (`none` means no aliases), and skills stop with a "run `/plugin configure`" message when a required value is still a placeholder.
 
-Skills pass these values to `worklog-digest` as command-line flags, using `${user_config.KEY}` substitution in the skill text. Claude Code substitutes non-sensitive values in skill content, and none of these are sensitive.
+Skills pass these values to the `bin/` commands as command-line flags, using `${user_config.KEY}` substitution in the skill text. Claude Code substitutes non-sensitive values in skill content, and none of these are sensitive.
 
 - `include`: a session counts only if its `cwd` matches one of these globs. Anything outside is ignored, so a forgotten personal repo fails safe.
 - `project_aliases`: optional display names. The default project name is the git repo's folder name, or the `cwd` folder name outside git.
@@ -212,17 +213,43 @@ Known gap: git commits get collected only for repos that had a Claude session th
 
 ## `/worklog:daily-log [date]`
 
-Date defaults to today. The skill runs `worklog-digest` with `` !`...` `` injection, so the digest is already in front of Claude when the skill loads. If an admin has set `disableSkillShellExecution`, the skill falls back to running the command with the Bash tool.
+Date defaults to today. The skill injects `worklog-daily context` with `` !`...` ``, so today's digest and inbox are already in front of Claude when the skill loads. If an admin has set `disableSkillShellExecution`, the injection reads `[shell command execution disabled by policy]` and the skill runs the same command with the Bash tool.
 
-1. Get the digest for the date.
-2. Read `inbox/<date>.md` and `open-items.md`.
+1. Get the context for the date: `Date`, `Today`, a `Status`, the inbox and the digest.
+2. Read `open-items.md` (ticket 07).
 3. Draft `daily/<date>.md` in the sink, uncommitted, using the format below. One Done bullet per piece of work, not per commit or prompt.
 4. Draft changes to `open-items.md`. New action items spotted in the digest ("need to ask Ravi about...") get added. Open items the day's work clearly completed get ticked. Claude doesn't invent plans. Plans only come from `/worklog:plan`.
 5. Show the daily draft and the `open-items.md` diff in chat.
 6. Wait. I either edit the files directly or ask for changes in chat ("drop the third bullet", "merge these two", "that item isn't done").
 7. When I approve, commit `daily/<date>.md` and `open-items.md`, delete `inbox/<date>.md`, and push. Commit message: `daily: 2026-12-15`.
 
-If I never approve, nothing gets committed. The next run for that date overwrites the draft. Running it again for a date that already has a committed log shows the existing log and asks before redrafting.
+If I never approve, nothing gets committed. The next run for that date overwrites the draft. Running it again for a date that already has a committed log shows the existing log and asks before redrafting. A redraft keeps the old log's Other work, since that day's inbox file is gone.
+
+### `worklog-daily`
+
+```
+worklog-daily context --sink PATH --include GLOBS [--tz TZ] [--aliases ALIASES] [--date D] [--projects-dir DIR]
+worklog-daily commit --sink PATH --date D
+```
+
+`context` prints `Date:`, `Today:`, `Status:` and `Daily file:` lines, then the committed log (if any), the inbox and the digest. It always exits 0, because a non-zero exit from an injected command stops the skill and shows only the command's stderr. Statuses:
+
+- `ready`: there's work or an inbox entry to log.
+- `nothing-to-log`: no work and an empty inbox. No file gets written.
+- `already-logged`: `daily/<date>.md` is in the last commit.
+- `not-configured`: a setting is still a `${user_config...}` placeholder. The unset settings are listed.
+- `error`: bad date or timezone, a sink that isn't a git repo, and so on. The error follows.
+
+`Uncommitted draft: yes` appears when the daily file exists but differs from the committed one.
+
+`commit` checks that the daily file exists and that its front matter has the right `date:`. It commits only that file and the deletion of `inbox/<date>.md` (`git commit --only`), so anything else in the sink stays out. A refused commit puts the inbox file back and leaves the draft. If the file is already committed it commits nothing and just pushes, so a rerun after a failed push sends the commit. Exit codes are the shared ones (0, 1, 2, 3, 4).
+
+How the skill is wired, and why (checked with Claude Code 2.1.351):
+
+- Injected commands go through the same permission check as Bash, so `allowed-tools: Bash(worklog-daily *)` lets the injection run. An injected command containing a shell variable such as `$1` fails that check.
+- `${user_config.KEY}` is substituted in injected commands but not in frontmatter, so `allowed-tools` can't name the sink path. The first write of the draft asks for permission. To skip that prompt, add `Edit(//absolute/path/to/sink/daily/**)` to `permissions.allow` in `~/.claude/settings.json`. Rules written as `Write(path)` never match, according to the permissions docs.
+- `$ARGUMENTS` is inserted as typed, without shell quoting. So the injected command never contains it: it always gathers today's context. For another day, Claude turns what I typed into YYYY-MM-DD and runs `worklog-daily context --date` with the Bash tool. Settings go in single quotes, so a path containing `'` would break the command.
+- A skill's `allowed-tools` grant ends with the turn that ran it. The commit happens in a later turn, after I approve, so it asks for permission once more.
 
 ### Daily file format
 
