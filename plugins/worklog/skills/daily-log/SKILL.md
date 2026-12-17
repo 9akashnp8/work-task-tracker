@@ -37,12 +37,17 @@ Then act on the `Status:` line:
 - `not-configured`: say the plugin isn't set up yet, list the unset settings, say to run `/plugin configure worklog@work-task-tracker`, and stop.
 - `error`: quote the error and stop.
 - `nothing-to-log`: say there's nothing to log for that day (no Claude Code work in the included folders and an empty inbox). Don't create a file. Stop.
-- `already-logged`: show the committed log and ask whether to redraft it from scratch. Stop unless I say yes.
+- `already-logged`: show the committed log. Then offer only what applies, and wait for my choice:
+  - If the context has `Unpushed commits: yes`, say the sink has commits that aren't pushed yet, and offer to push them. If I say yes, run the commit command in step 4; with the log unchanged it only pushes. If I also want inbox entries added, add them first and push with that commit.
+  - If the Inbox section isn't `(empty)`, say those entries were logged after this day's log was committed, and offer to add them to its Other work. If I say yes, add them to the daily file and go to step 3.
+  - Offer to redraft the log. If I say yes, go on to step 2.
 - `ready`: go on.
+
+If the context has `Uncommitted draft: yes` and the status is `ready` or `already-logged`, an earlier run's draft is still in the sink, and it may hold my edits. Before writing anything, read it, show it, and ask whether to keep reviewing it (go to step 3) or redraft it.
 
 ## 2. Draft
 
-Write the draft to the `Daily file:` path with the Write tool, replacing any earlier uncommitted draft. Use this format:
+Write the draft to the `Daily file:` path with the Write tool. Use this format:
 
 ```markdown
 ---
@@ -59,11 +64,11 @@ projects: [billing-api, infra]
 - Interviewed backend candidate
 ```
 
-- `date` is the day being logged. `projects` lists the projects under Done, in the same order. Use `[]` if there are none.
+- `date` is the day being logged. `projects` lists the projects under Done, in the same order, and stays in step with the `###` headings through every edit. Use `[]` if there are none. Put a name in double quotes if it contains `:`, `,`, `[`, `]`, `#` or a quote.
 - **Done** has one `###` heading per project, named as in the digest. Write one bullet per piece of work, not one per prompt: several prompts toward one goal make one bullet. Say what changed and, when the digest shows it, why. Use the past tense and plain words, keep each bullet to one line, and don't list files. Add `(branch name)` when the branch names the work.
 - Leave out turns that weren't work, such as questions about Claude Code itself. Don't add anything the digest doesn't show.
 - **Other work** has one bullet per inbox entry, lightly tidied. Keep every entry.
-- When redrafting a day that's already logged, keep the committed log's Other work bullets too. Their inbox file was removed when that log was committed.
+- When redrafting a day that's already logged, keep the committed log's Other work bullets too, since their inbox file was removed when that log was committed. Also keep any Done bullets in it that the digest doesn't show, since I added them by hand.
 - Leave out any section that would be empty.
 
 ## 3. Review
@@ -85,8 +90,9 @@ worklog-daily commit --sink '${user_config.sink_path}' --date YYYY-MM-DD
 It commits the daily file as `daily: <day>`, removes that day's inbox file in the same commit, and pushes. Reply with one line based on the exit code:
 
 - 0: say the log is committed and pushed.
-- 3: say it's committed but not pushed, quote git's error, and say that running `/worklog:daily-log` for that day again and approving will push it.
+- 3: say it's committed but not pushed, quote git's error, and say that running `/worklog:daily-log` for that day again will offer to push it.
 - 1: say nothing was committed, quote git's error, and say the draft is still in the sink.
-- 2 or 4: quote the error, and say the draft is still in the sink.
+- 2: quote the error. If it's about inbox entries not in the log, offer to add them to Other work. Otherwise say the draft is still in the sink.
+- 4: quote the error, and say the draft is still in the sink.
 
 Don't run git yourself, and don't edit any file other than the daily file.

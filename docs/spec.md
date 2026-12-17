@@ -223,7 +223,7 @@ Date defaults to today. The skill injects `worklog-daily context` with `` !`...`
 6. Wait. I either edit the files directly or ask for changes in chat ("drop the third bullet", "merge these two", "that item isn't done").
 7. When I approve, commit `daily/<date>.md` and `open-items.md`, delete `inbox/<date>.md`, and push. Commit message: `daily: 2026-12-15`.
 
-If I never approve, nothing gets committed. The next run for that date overwrites the draft. Running it again for a date that already has a committed log shows the existing log and asks before redrafting. A redraft keeps the old log's Other work, since that day's inbox file is gone.
+If I never approve, nothing gets committed. The next run for that date overwrites the draft. Running it again for a date that already has a committed log shows the existing log and asks before redrafting. A redraft keeps the old log's Other work, since that day's inbox file is gone, and Done bullets the digest doesn't show. The same run offers to push a log that was committed but not pushed, and to add inbox entries logged after the day's log was committed. If an uncommitted draft from an earlier run exists, it's shown, and Claude asks whether to keep reviewing it or redraft.
 
 ### `worklog-daily`
 
@@ -236,18 +236,23 @@ worklog-daily commit --sink PATH --date D
 
 - `ready`: there's work or an inbox entry to log.
 - `nothing-to-log`: no work and an empty inbox. No file gets written.
-- `already-logged`: `daily/<date>.md` is in the last commit.
+- `already-logged`: HEAD has `daily/<date>.md`.
 - `not-configured`: a setting is still a `${user_config...}` placeholder. The unset settings are listed.
 - `error`: bad date or timezone, a sink that isn't a git repo, and so on. The error follows.
 
-`Uncommitted draft: yes` appears when the daily file exists but differs from the committed one.
+`Uncommitted draft: yes` appears when the daily file exists but differs from HEAD's. `Unpushed commits: yes` appears when the branch has commits its upstream lacks, or has never been pushed.
 
-`commit` checks that the daily file exists and that its front matter has the right `date:`. It commits only that file and the deletion of `inbox/<date>.md` (`git commit --only`), so anything else in the sink stays out. A refused commit puts the inbox file back and leaves the draft. If the file is already committed it commits nothing and just pushes, so a rerun after a failed push sends the commit. Exit codes are the shared ones (0, 1, 2, 3, 4).
+`commit` checks that the daily file exists and that its front matter has the right `date:` (quoted or not). It commits only that file and the deletion of `inbox/<date>.md` (`git commit --only`), so anything else in the sink stays out. An inbox file that was never committed is deleted once the log is. A refused commit puts the inbox file back and leaves the draft. If the daily file is the same as HEAD's:
+
+- and an inbox file exists, its entries aren't in the log, so it refuses (exit 2) rather than delete them.
+- otherwise it commits nothing and just pushes, so a rerun after a failed push sends the commit.
+
+Exit codes are the shared ones (0, 1, 2, 3, 4). Git output is read as UTF-8 whatever the locale, since a committed log can hold any text.
 
 How the skill is wired, and why (checked with Claude Code 2.1.351):
 
 - Injected commands go through the same permission check as Bash, so `allowed-tools: Bash(worklog-daily *)` lets the injection run. An injected command containing a shell variable such as `$1` fails that check.
-- `${user_config.KEY}` is substituted in injected commands but not in frontmatter, so `allowed-tools` can't name the sink path. The first write of the draft asks for permission. To skip that prompt, add `Edit(//absolute/path/to/sink/daily/**)` to `permissions.allow` in `~/.claude/settings.json`. Rules written as `Write(path)` never match, according to the permissions docs.
+- `${user_config.KEY}` is substituted in injected commands but not in frontmatter, so `allowed-tools` can't name the sink path. The first write of the draft asks for permission. To skip that prompt, add `Edit(//absolute/path/to/sink/daily/**)` to `permissions.allow` in `~/.claude/settings.json`. The permissions docs (code.claude.com/docs/en/permissions) say `Write(path)` rules don't match, and to write an `Edit` rule instead.
 - `$ARGUMENTS` is inserted as typed, without shell quoting. So the injected command never contains it: it always gathers today's context. For another day, Claude turns what I typed into YYYY-MM-DD and runs `worklog-daily context --date` with the Bash tool. Settings go in single quotes, so a path containing `'` would break the command.
 - A skill's `allowed-tools` grant ends with the turn that ran it. The commit happens in a later turn, after I approve, so it asks for permission once more.
 

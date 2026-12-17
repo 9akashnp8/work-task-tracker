@@ -1,7 +1,8 @@
 """Dates and timezones shared by the worklog commands."""
 
 import os
-from datetime import datetime, time, timedelta, timezone
+import re
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from worklog.errors import UsageError
@@ -28,6 +29,16 @@ def now_utc():
     if moment is None or moment.tzinfo is None:
         raise UsageError(f"WORKLOG_NOW must be ISO 8601 with an offset, got: {override}")
     return moment
+
+
+def parse_day(text):
+    """A date from exactly YYYY-MM-DD (fromisoformat alone also takes 20261216 and 2026-W51-3)."""
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return date.fromisoformat(text)
+    except ValueError:
+        pass
+    raise UsageError(f"--date must be YYYY-MM-DD, got: {text}")
 
 
 def today(tz_name):

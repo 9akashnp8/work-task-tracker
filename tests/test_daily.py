@@ -2,8 +2,6 @@
 
 import os
 import subprocess
-import tempfile
-from pathlib import Path
 
 from sink_case import GIT_ENV, REPO_ROOT, SinkRepoCase, git
 
@@ -26,25 +24,26 @@ projects: [demo-api]
 
 
 class DailyCase(SinkRepoCase):
-    def daily(self, command, *args, sink=None, now=NOW):
+    def daily(self, command, *args, sink=None, now=NOW, env=None):
         return subprocess.run(
             [str(DAILY_CMD), command, "--sink", str(sink or self.sink), *args],
-            env={**os.environ, **GIT_ENV, "WORKLOG_NOW": now},
+            env={**os.environ, **GIT_ENV, "WORKLOG_NOW": now, **(env or {})},
             capture_output=True,
             text=True,
         )
 
-    def context(self, *args, include="/home/dev/work/**", sink=None, now=NOW):
+    def context(self, *args, include="/home/dev/work/**", sink=None, now=NOW, env=None):
         return self.daily("context", "--include", include, "--tz", "UTC", "--aliases", "none",
-                          "--projects-dir", str(FIXTURES), *args, sink=sink, now=now)
+                          "--projects-dir", str(FIXTURES), *args, sink=sink, now=now, env=env)
 
-    def commit_file(self, rel_path, text, message="setup"):
+    def commit_file(self, rel_path, text, message="setup", push=True):
         path = self.sink / rel_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_bytes(text.encode("utf-8") if isinstance(text, str) else text)
         git(self.sink, "add", rel_path)
         git(self.sink, "commit", "-m", message)
-        git(self.sink, "push")
+        if push:
+            git(self.sink, "push")
 
 
 class DailyContextTest(DailyCase):
@@ -102,6 +101,34 @@ class DailyContextTest(DailyCase):
         self.assertIn("Status: ready\n", result.stdout)
         self.assertIn("Uncommitted draft: yes\n", result.stdout)
 
+    def test_a_committed_log_with_crlf_endings_is_not_a_draft(self):
+        self.commit_file(f"daily/{WORK_DAY}.md", DRAFT.replace("\n", "\r\n").encode())
+
+        result = self.context("--date", WORK_DAY)
+
+        self.assertIn("Status: already-logged\n", result.stdout)
+        self.assertNotIn("Uncommitted draft", result.stdout)
+
+    def test_a_commit_that_was_not_pushed_is_flagged(self):
+        self.commit_file(f"daily/{WORK_DAY}.md", DRAFT, push=False)
+
+        before = self.context("--date", WORK_DAY)
+        git(self.sink, "push")
+        after = self.context("--date", WORK_DAY)
+
+        self.assertIn("Unpushed commits: yes\n", before.stdout)
+        self.assertNotIn("Unpushed", after.stdout)
+
+    def test_the_committed_log_reads_as_utf8_whatever_the_locale(self):
+        self.commit_file(f"daily/{WORK_DAY}.md", DRAFT + "- Reviewed Ānanya’s PR — merged\n")
+
+        result = self.context("--date", WORK_DAY,
+                              env={"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"})
+
+        self.assertIn("Status: already-logged\n", result.stdout)
+        self.assertIn("Ānanya’s PR — merged", result.stdout)
+        self.assertNotIn("Uncommitted draft", result.stdout)
+
     def test_unset_settings_say_not_configured_and_still_exit_0(self):
         result = self.context(include="${user_config.include}", sink="${user_config.sink_path}")
 
@@ -113,6 +140,7 @@ class DailyContextTest(DailyCase):
     def test_problems_are_reported_as_an_error_status_and_exit_0(self):
         for args, sink, expected in (
             (("--date", "16-12-2026"), None, "YYYY-MM-DD"),
+            (("--date", "20261216"), None, "YYYY-MM-DD"),
             ((), self.tmp / "not-a-repo", "not a git repo"),
             (("--tz", "Mars/Olympus"), None, "unknown timezone"),
         ):
@@ -181,6 +209,58 @@ class DailyCommitTest(DailyCase):
         self.assertIn("date: 2026-12-01", mismatched.stderr)
         self.assertEqual(self.remote_log()[0], "setup")
         self.assertTrue((self.sink / "inbox" / f"{WORK_DAY}.md").exists())
+
+    def test_inbox_entries_added_after_the_log_was_committed_are_not_deleted(self):
+        self.commit_file(f"daily/{WORK_DAY}.md", DRAFT)
+        self.commit_file(f"inbox/{WORK_DAY}.md", "- Late call with Ravi\n")
+
+        result = self.commit()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(f"inbox/{WORK_DAY}.md", result.stderr)
+        self.assertEqual(self.remote_log()[0], "setup")
+        self.assertTrue((self.sink / "inbox" / f"{WORK_DAY}.md").exists())
+
+    def test_a_draft_hidden_from_git_status_is_still_committed(self):
+        git(self.sink, "config", "status.showUntrackedFiles", "no")
+        self.write_draft()
+
+        result = self.commit()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.remote_log()[0], f"daily: {WORK_DAY}")
+
+    def test_an_inbox_removed_with_git_rm_is_removed_in_the_commit(self):
+        self.commit_file(f"inbox/{WORK_DAY}.md", "- Kept\n")
+        git(self.sink, "rm", "-q", f"inbox/{WORK_DAY}.md")
+        self.write_draft()
+
+        result = self.commit()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = git(self.remote, "ls-tree", "-r", "--name-only", "main").split()
+        self.assertNotIn(f"inbox/{WORK_DAY}.md", files)
+        self.assertEqual(git(self.sink, "status", "--porcelain"), "")
+
+    def test_an_inbox_file_never_committed_is_removed_once_the_log_is(self):
+        (self.sink / "inbox").mkdir()
+        (self.sink / "inbox" / f"{WORK_DAY}.md").write_text("- Hand-made entry\n")
+        self.write_draft()
+
+        result = self.commit()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.sink / "inbox" / f"{WORK_DAY}.md").exists())
+        self.assertEqual(git(self.sink, "status", "--porcelain"), "")
+
+    def test_front_matter_date_may_be_quoted_or_commented(self):
+        for line in (f'date: "{WORK_DAY}"', f"date: '{WORK_DAY}'  # backfilled"):
+            with self.subTest(line=line):
+                self.write_draft(DRAFT.replace(f"date: {WORK_DAY}", line))
+
+                result = self.commit()
+
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_refused_commit_puts_the_inbox_back_and_keeps_the_draft(self):
         self.commit_file(f"inbox/{WORK_DAY}.md", "- Kept\n")

@@ -26,13 +26,44 @@ GIT_ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 
 def git(sink, *args):
+    """Run git in the sink. Output is read as UTF-8, whatever the locale: it can hold file content."""
     return subprocess.run(
         ["git", "-C", str(sink), *args],
         env=GIT_ENV,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
+
+
+def inbox_path(day):
+    return f"inbox/{day}.md"
+
+
+def is_tracked(sink, rel_path):
+    """Whether git's index has the file (committed, or staged to be)."""
+    return git(sink, "ls-files", "--error-unmatch", "--", rel_path).returncode == 0
+
+
+def committed_text(sink, rel_path):
+    """The file as of HEAD, or None if HEAD doesn't have it (or there's no commit yet)."""
+    shown = git(sink, "show", f"HEAD:{rel_path}")
+    return shown.stdout if shown.returncode == 0 else None
+
+
+def unchanged_since_head(sink, rel_path):
+    """Whether the file on disk is the one in HEAD."""
+    return (committed_text(sink, rel_path) is not None
+            and git(sink, "diff", "--quiet", "HEAD", "--", rel_path).returncode == 0)
+
+
+def has_unpushed_commits(sink):
+    """Whether HEAD has commits its upstream lacks. A branch never pushed counts."""
+    if git(sink, "rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+        return False
+    ahead = git(sink, "rev-list", "--count", "@{upstream}..HEAD")
+    return ahead.returncode != 0 or ahead.stdout.strip() != "0"
 
 
 def require_sink_root(sink_arg):
@@ -61,13 +92,48 @@ def append_line(text, line):
     return f"{text}{separator}{line}\n"
 
 
+def commit_only(sink, paths, message, restore):
+    """Commit `paths` exactly as they are in the working tree, and nothing else.
+
+    `git commit --only` leaves other staged changes out. New files are added with
+    --intent-to-add first. If git refuses, the index is put back, `restore()` undoes the
+    caller's file changes, git's reason goes to stderr, and COMMIT_REFUSED is returned.
+    Returns None when committed.
+    """
+    added = []
+    for rel_path in paths:
+        if (sink / rel_path).exists() and not is_tracked(sink, rel_path):
+            added.append(rel_path)
+    result = git(sink, "add", "--intent-to-add", "--", *added) if added else None
+    if result is None or result.returncode == 0:
+        result = git(sink, "commit", "--only", "-m", message, "--", *paths)
+    if result.returncode == 0:
+        return None
+    if added:
+        git(sink, "rm", "--cached", "--quiet", "--ignore-unmatch", "--", *added)
+    restore()
+    details = "\n".join(s for s in (result.stdout.strip(), result.stderr.strip()) if s)
+    print(f"git commit failed, nothing committed:\n"
+          f"{details or '(git gave no reason; a commit hook may have refused it)'}", file=sys.stderr)
+    return ExitCode.COMMIT_REFUSED
+
+
+def report_push(sink, done):
+    """Push, and print `done` with how the push went. Returns OK or NOT_PUSHED."""
+    error = push(sink)
+    if error:
+        print(f"{done} It's not pushed:\n{error}")
+        return ExitCode.NOT_PUSHED
+    print(f"{done} It's pushed.")
+    return ExitCode.OK
+
+
 def change_commit_push(sink, rel_path, change, message):
     """Rewrite sink/rel_path with change(old_text), commit only that file, push.
 
     `change` gets and returns text with "\n" line endings; a file that used CRLF is
-    written back with CRLF. Returns an ExitCode. The commit takes the file straight from
-    the working tree (`git commit --only`), so other staged changes stay out of it, and
-    a refused commit leaves the file byte-for-byte and the index as they were.
+    written back with CRLF. Returns an ExitCode. A refused commit leaves the file
+    byte-for-byte and the index as they were.
     """
     path = sink / rel_path
     is_new = not path.exists()
@@ -78,28 +144,16 @@ def change_commit_push(sink, rel_path, change, message):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(changed.replace("\n", eol).encode("utf-8"))
 
-    tracked = git(sink, "ls-files", "--error-unmatch", "--", rel_path).returncode == 0
-    if not tracked:
-        git(sink, "add", "--intent-to-add", "--", rel_path)
-    commit = git(sink, "commit", "--only", "-m", message, "--", rel_path)
-    if commit.returncode != 0:
-        if not tracked:
-            git(sink, "rm", "--cached", "--quiet", "--", rel_path)
+    def restore():
         if is_new:
             path.unlink()
         else:
             path.write_bytes(original)
-        details = "\n".join(s for s in (commit.stdout.strip(), commit.stderr.strip()) if s)
-        print(f"git commit failed, nothing saved:\n{details or '(git gave no reason; a commit hook may have refused it)'}",
-              file=sys.stderr)
-        return ExitCode.COMMIT_REFUSED
 
-    error = push(sink)
-    if error:
-        print(f"Added to {rel_path} and committed, but not pushed:\n{error}")
-        return ExitCode.NOT_PUSHED
-    print(f"Added to {rel_path}, committed and pushed.")
-    return ExitCode.OK
+    refused = commit_only(sink, [rel_path], message, restore)
+    if refused:
+        return refused
+    return report_push(sink, f"Added to {rel_path} and committed.")
 
 
 def entry_text(raw):
@@ -118,7 +172,7 @@ def prepare(args):
 def cmd_log(args):
     sink, text, day = prepare(args)
     line = f"- {text}"
-    return change_commit_push(sink, f"inbox/{day}.md", partial(append_line, line=line), f"log: {day}")
+    return change_commit_push(sink, inbox_path(day), partial(append_line, line=line), f"log: {day}")
 
 
 def cmd_todo(args):

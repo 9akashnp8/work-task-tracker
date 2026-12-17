@@ -13,40 +13,31 @@
 import argparse
 import re
 import sys
-from datetime import date
+from enum import Enum
 
 from worklog import digest
-from worklog.clock import today
+from worklog.clock import parse_day, today
 from worklog.errors import ExitCode, UsageError
-from worklog.sink import git, push, require_sink_root
+from worklog.sink import (
+    commit_only, committed_text, git, has_unpushed_commits, inbox_path, is_tracked, report_push,
+    require_sink_root, unchanged_since_head,
+)
 
 PLACEHOLDER = "${user_config."
-SETTING_FOR = {"sink": "sink_path", "include": "include", "tz": "timezone", "aliases": "project_aliases"}
+# argparse dest -> the userConfig key the skill fills it from
+USER_CONFIG_KEY = {"sink": "sink_path", "include": "include", "tz": "timezone", "aliases": "project_aliases"}
+
+
+class Status(str, Enum):
+    READY = "ready"
+    NOTHING_TO_LOG = "nothing-to-log"
+    ALREADY_LOGGED = "already-logged"
+    NOT_CONFIGURED = "not-configured"
+    ERROR = "error"
 
 
 def daily_path(day):
     return f"daily/{day}.md"
-
-
-def inbox_path(day):
-    return f"inbox/{day}.md"
-
-
-def parse_day(text):
-    try:
-        return date.fromisoformat(text)
-    except ValueError:
-        raise UsageError(f"--date must be YYYY-MM-DD, got: {text}")
-
-
-def is_tracked(sink, rel_path):
-    return git(sink, "ls-files", "--error-unmatch", "--", rel_path).returncode == 0
-
-
-def committed_text(sink, rel_path):
-    """The file as of the last commit, or None if it isn't in it."""
-    shown = git(sink, "show", f"HEAD:{rel_path}")
-    return shown.stdout if shown.returncode == 0 else None
 
 
 # ---------------------------------------------------------------- context
@@ -56,43 +47,43 @@ def cmd_context(args):
     try:
         print(context(args), end="")
     except UsageError as e:
-        print(f"Status: error\nError: {e}")
+        print(f"Status: {Status.ERROR.value}\nError: {e}")
     except Exception as e:  # noqa: BLE001 - the skill must load; Claude reports the error
-        print(f"Status: error\nError: unexpected error: {e!r}")
+        print(f"Status: {Status.ERROR.value}\nError: unexpected error: {e!r}")
     return ExitCode.OK
 
 
 def context(args):
-    unset = [SETTING_FOR[k] for k in SETTING_FOR if PLACEHOLDER in getattr(args, k)]
+    unset = [key for dest, key in USER_CONFIG_KEY.items() if PLACEHOLDER in getattr(args, dest)]
     if unset:
-        return f"Status: not-configured\nUnset settings: {', '.join(unset)}\n"
+        return f"Status: {Status.NOT_CONFIGURED.value}\nUnset settings: {', '.join(unset)}\n"
 
     sink = require_sink_root(args.sink)
     now = today(args.tz)
     day = parse_day(args.date) if args.date else now
-    daily = sink / daily_path(day)
-    logged = committed_text(sink, daily_path(day))
+    daily_rel = daily_path(day)
+    committed_log = committed_text(sink, daily_rel)
     inbox_file = sink / inbox_path(day)
     inbox = inbox_file.read_text(encoding="utf-8").strip() if inbox_file.exists() else ""
-    work = digest.build_digest(argparse.Namespace(
-        date=day, tz=args.tz, include=args.include, sink=str(sink), aliases=args.aliases,
-        projects_dir=args.projects_dir,
-    )).strip()
+    digest_text = digest.build_digest(day, args.tz, args.include, str(sink), args.aliases,
+                                      args.projects_dir).strip()
 
-    if logged is not None:
-        status = "already-logged"
-    elif not work and not inbox:
-        status = "nothing-to-log"
+    if committed_log is not None:
+        status = Status.ALREADY_LOGGED
+    elif not digest_text and not inbox:
+        status = Status.NOTHING_TO_LOG
     else:
-        status = "ready"
+        status = Status.READY
 
-    out = [f"Date: {day}", f"Today: {now}", f"Status: {status}", f"Daily file: {daily}"]
-    if daily.exists() and (logged is None or daily.read_text(encoding="utf-8") != logged):
+    out = [f"Date: {day}", f"Today: {now}", f"Status: {status.value}", f"Daily file: {sink / daily_rel}"]
+    if (sink / daily_rel).exists() and not unchanged_since_head(sink, daily_rel):
         out.append("Uncommitted draft: yes")
-    if logged is not None:
-        out += ["", "## Committed log", "", logged.strip()]
+    if has_unpushed_commits(sink):
+        out.append("Unpushed commits: yes")
+    if committed_log is not None:
+        out += ["", "## Committed log", "", committed_log.strip()]
     out += ["", f"## Inbox ({inbox_path(day)})", "", inbox or "(empty)"]
-    out += ["", "## Digest", "", work or "(no Claude Code work that day)"]
+    out += ["", "## Digest", "", digest_text or "(no Claude Code work that day)"]
     return "\n".join(out) + "\n"
 
 
@@ -100,61 +91,63 @@ def context(args):
 
 
 def front_matter_date(text):
-    """The `date:` value from the file's front matter, or None."""
-    match = re.match(r"\A\ufeff?---\r?\n(.*?)\r?\n---", text, re.DOTALL)
+    """The `date:` value from the file's front matter, unquoted, or None."""
+    match = re.match(r"\A\ufeff?---\n(.*?)\n---", text, re.DOTALL)
     if not match:
         return None
-    found = re.search(r"^date:\s*(\S+)\s*$", match.group(1), re.MULTILINE)
-    return found.group(1) if found else None
+    found = re.search(r"""^date:\s*(["']?)([^\s"'#]+)\1\s*(#.*)?$""", match.group(1), re.MULTILINE)
+    return found.group(2) if found else None
+
+
+def check_daily_file(sink, day):
+    daily = sink / daily_path(day)
+    text = daily.read_text(encoding="utf-8") if daily.is_file() else ""
+    if not text.strip():
+        raise UsageError(f"no daily log to commit at {daily}")
+    found = front_matter_date(text)
+    if found != str(day):
+        raise UsageError(f"{daily_path(day)} must start with front matter holding date: {day}, "
+                         f"but it has date: {found or '(none)'}")
 
 
 def cmd_commit(args):
     sink = require_sink_root(args.sink)
     day = parse_day(args.date)
     daily_rel, inbox_rel = daily_path(day), inbox_path(day)
-    daily = sink / daily_rel
-    if not daily.is_file() or not daily.read_text(encoding="utf-8").strip():
-        raise UsageError(f"no daily log to commit at {daily}")
-    found = front_matter_date(daily.read_text(encoding="utf-8"))
-    if found != str(day):
-        raise UsageError(f"{daily_rel} must start with front matter holding date: {day}, "
-                         f"but it has date: {found or '(none)'}")
+    check_daily_file(sink, day)
 
     inbox = sink / inbox_rel
-    inbox_tracked = is_tracked(sink, inbox_rel)
-    daily_tracked = is_tracked(sink, daily_rel)
-    daily_changed = git(sink, "status", "--porcelain", "--", daily_rel).stdout.strip() != ""
-    if not daily_changed and not inbox_tracked:
-        return report_push(sink, f"{daily_rel} is already committed, nothing new to commit.")
+    inbox_bytes = inbox.read_bytes() if inbox.exists() else None
+    inbox_committed = committed_text(sink, inbox_rel) is not None
 
-    paths = [daily_rel] + ([inbox_rel] if inbox_tracked else [])
-    inbox_bytes = inbox.read_bytes() if inbox_tracked and inbox.exists() else None
-    if inbox_bytes is not None:
-        inbox.unlink()
-    if not daily_tracked:
-        git(sink, "add", "--intent-to-add", "--", daily_rel)
-    result = git(sink, "commit", "--only", "-m", f"daily: {day}", "--", *paths)
-    if result.returncode != 0:
-        if not daily_tracked:
-            git(sink, "rm", "--cached", "--quiet", "--", daily_rel)
+    if unchanged_since_head(sink, daily_rel):
         if inbox_bytes is not None:
+            raise UsageError(f"{inbox_rel} has entries that aren't in {daily_rel} yet. "
+                             "Add them to the log (or delete the inbox file), then commit again.")
+        if not inbox_committed:
+            return report_push(sink, f"{daily_rel} is already committed; nothing new to commit.")
+
+    # The inbox goes in the same commit when HEAD has it. One that was never committed
+    # is deleted once the log is in, since the draft was made from it.
+    paths = [daily_rel] + ([inbox_rel] if inbox_committed else [])
+    if inbox_committed and inbox_bytes is not None:
+        inbox.unlink()
+
+    def restore():
+        if inbox_committed and inbox_bytes is not None:
             inbox.write_bytes(inbox_bytes)
-        details = "\n".join(s for s in (result.stdout.strip(), result.stderr.strip()) if s)
-        print(f"git commit failed, nothing committed; the draft is still at {daily_rel}:\n"
-              f"{details or '(git gave no reason; a commit hook may have refused it)'}", file=sys.stderr)
-        return ExitCode.COMMIT_REFUSED
 
-    removed = f" and removed {inbox_rel}" if inbox_tracked else ""
+    refused = commit_only(sink, paths, f"daily: {day}", restore)
+    if refused:
+        print(f"The draft is still at {daily_rel}.", file=sys.stderr)
+        return refused
+
+    if not inbox_committed and inbox_bytes is not None:
+        if is_tracked(sink, inbox_rel):
+            git(sink, "rm", "--cached", "--quiet", "--", inbox_rel)
+        inbox.unlink()
+    removed = f" and removed {inbox_rel}" if inbox_bytes is not None or inbox_committed else ""
     return report_push(sink, f"Committed {daily_rel}{removed}.")
-
-
-def report_push(sink, done):
-    error = push(sink)
-    if error:
-        print(f"{done} Not pushed:\n{error}")
-        return ExitCode.NOT_PUSHED
-    print(f"{done} Pushed.")
-    return ExitCode.OK
 
 
 # ---------------------------------------------------------------- command
@@ -169,12 +162,8 @@ def main(argv):
 
     ctx = sub.add_parser("context", help="print the day's status, inbox and digest")
     ctx.add_argument("--sink", required=True, help="path to the sink git repo")
-    ctx.add_argument("--include", required=True, help="comma-separated globs of work folders")
-    ctx.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
-    ctx.add_argument("--aliases", default="none", help="'path=Name; path=Name', or 'none'")
     ctx.add_argument("--date", help="YYYY-MM-DD (default: today)")
-    ctx.add_argument("--projects-dir", default=digest.default_projects_dir(),
-                     help="Claude Code's projects folder (default: ~/.claude/projects)")
+    digest.add_source_args(ctx)
     ctx.set_defaults(run=cmd_context)
 
     commit = sub.add_parser("commit", help="commit the approved daily log and push")

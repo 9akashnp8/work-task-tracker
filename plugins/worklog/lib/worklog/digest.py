@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, tzinfo
 from pathlib import Path
 
-from worklog.clock import day_bounds, resolve_tz, today
+from worklog.clock import day_bounds, parse_day, resolve_tz, today
 from worklog.errors import ExitCode, UsageError
 from worklog.sessions import Record, read_records
 
@@ -263,15 +263,16 @@ class Bullet:
     branches: set
 
 
-def build_digest(args):
-    day = Day.of(args.date or today(args.tz), args.tz)
-    scope = Scope(args.include, args.sink)
-    projects = Projects(parse_aliases(args.aliases))
-    if not Path(args.projects_dir).is_dir():
-        raise UsageError(f"no Claude Code projects folder at {args.projects_dir}")
+def build_digest(day, tz_name, include, sink, aliases, projects_dir):
+    """The digest for `day` (a date, or None for today) as Markdown; "" for a day with no work."""
+    day = Day.of(day or today(tz_name), tz_name)
+    scope = Scope(include, sink)
+    projects = Projects(parse_aliases(aliases))
+    if not Path(projects_dir).is_dir():
+        raise UsageError(f"no Claude Code projects folder at {projects_dir}")
 
     bullets = defaultdict(list)  # project key -> [Bullet]
-    for turn in work_turns(build_turns(read_records(args.projects_dir, modified_since=day.start))):
+    for turn in work_turns(build_turns(read_records(projects_dir, modified_since=day.start))):
         for key, records in records_by_project(turn, projects, scope).items():
             todays = [r for r in records if day.contains(r)]
             if todays:
@@ -350,9 +351,18 @@ def default_projects_dir():
 
 def iso_date(text):
     try:
-        return date.fromisoformat(text)
-    except ValueError:
+        return parse_day(text)
+    except UsageError:
         raise argparse.ArgumentTypeError(f"must be YYYY-MM-DD, got: {text}")
+
+
+def add_source_args(parser):
+    """The flags that say which sessions count, shared with `worklog-daily context`."""
+    parser.add_argument("--include", required=True, help="comma-separated globs of work folders")
+    parser.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
+    parser.add_argument("--aliases", default="none", help="'path=Name; path=Name', or 'none'")
+    parser.add_argument("--projects-dir", default=default_projects_dir(),
+                        help="Claude Code's projects folder (default: ~/.claude/projects)")
 
 
 def main(argv):
@@ -362,15 +372,12 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="worklog-digest", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--date", type=iso_date, help="day to digest, YYYY-MM-DD (default: today)")
-    parser.add_argument("--include", required=True, help="comma-separated globs of work folders")
     parser.add_argument("--sink", required=True, help="the sink repo; sessions inside it are skipped")
-    parser.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
-    parser.add_argument("--aliases", default="none", help="'path=Name; path=Name', or 'none'")
-    parser.add_argument("--projects-dir", default=default_projects_dir(),
-                        help="Claude Code's projects folder (default: ~/.claude/projects)")
+    add_source_args(parser)
     args = parser.parse_args(argv)
     try:
-        sys.stdout.write(build_digest(args))
+        sys.stdout.write(build_digest(args.date, args.tz, args.include, args.sink, args.aliases,
+                                      args.projects_dir))
         return ExitCode.OK
     except UsageError as e:
         print(f"worklog-digest: {e}", file=sys.stderr)
