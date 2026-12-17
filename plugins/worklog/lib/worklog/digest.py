@@ -9,6 +9,7 @@ input, 4 unexpected error.
 import argparse
 import fnmatch
 import os
+import posixpath
 import re
 import sys
 from collections import defaultdict
@@ -18,7 +19,7 @@ from pathlib import Path
 
 from worklog.clock import day_bounds, parse_day, resolve_tz, today
 from worklog.errors import ExitCode, UsageError
-from worklog.repo import find_repo, my_commits
+from worklog.repo import CommitLookup, find_repo, my_commits
 from worklog.sessions import Record, read_records
 
 PROMPT_LIMIT = 500
@@ -28,10 +29,17 @@ OWN_COMMANDS = "/worklog:"
 REVIEW_COMMANDS = ("/worklog:daily-log", "/worklog:weekly-report")
 FILES_LIMIT = 20
 COMMIT_LIMIT = 120
-# PR, merge request and issue links: GitHub, GitLab, Bitbucket, Jira, Linear.
+_HOST = r"https?://[A-Za-z0-9.-]+(?::\d+)?"
+_SEGMENT = r"[A-Za-z0-9_.~-]+"
+# PR, merge request and issue links, by the shape of their path, so that an API route
+# like /api/issues/5 or a docs path like /blob/main/docs/issues/12 doesn't count.
 LINK = re.compile(
-    r"https?://[^\s<>()\[\]{}\"'`]+?"
-    r"/(?:pull|issues|merge_requests|pull-requests|browse|issue)/(?:\d+|[A-Z][A-Z0-9]+-\d+)(?![\w-])"
+    rf"(?:{_HOST}/{_SEGMENT}/{_SEGMENT}/(?:pull|pulls|issues)/\d+"  # GitHub, Gitea, Forgejo
+    rf"|{_HOST}/{_SEGMENT}(?:/{_SEGMENT})*/-/(?:merge_requests|issues)/\d+"  # GitLab
+    rf"|{_HOST}/{_SEGMENT}/{_SEGMENT}/pull-requests/\d+"  # Bitbucket
+    rf"|{_HOST}/browse/[A-Z][A-Z0-9]+-\d+"  # Jira
+    rf"|{_HOST}/{_SEGMENT}/issue/[A-Z][A-Z0-9]+-\d+"  # Linear
+    r")(?![\w-])"
 )
 
 
@@ -39,8 +47,10 @@ LINK = re.compile(
 
 
 def normalise(path):
-    """Forward slashes and no trailing slash, so two spellings of one folder compare equal."""
+    """Forward slashes, no trailing slash and no `..`, so two spellings of one folder compare equal."""
     path = path.replace("\\", "/")
+    if "/." in path:
+        path = posixpath.normpath(path)
     return path.rstrip("/") or path[:1]
 
 
@@ -98,36 +108,57 @@ def parse_aliases(text):
     return aliases
 
 
+@dataclass
+class Project:
+    spelling: str  # the repo folder (or the folder itself, outside git) as first seen
+    main_folder: str  # git's main repo folder; None outside git
+    commit_note: str = ""  # why commits can't be looked up, when they can't
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where a working folder sits: its project, and the top of its checkout."""
+
+    key: str  # the project key: the folded repo folder
+    top: str  # the checkout's top folder, spelled like the cwd (the cwd itself outside git)
+
+
 class Projects:
     """Maps a working folder to its project: its git repo, worktrees included."""
 
     def __init__(self, aliases):
         self.aliases = aliases
-        self.keys = {}  # cwd -> project key (the folded repo folder)
-        self.tops = {}  # cwd -> normalised top folder of its checkout (the cwd itself outside git)
-        self.spelling = {}  # project key -> repo folder as first seen
-        self.repos = {}  # project key -> the repo's main folder, or None outside git
-        self.gone = set()  # project keys whose folder no longer exists
+        self.places = {}  # cwd -> Place
+        self.projects = {}  # project key -> Project
+
+    def place(self, cwd):
+        if cwd not in self.places:
+            lookup = find_repo(cwd)
+            repo = lookup.repo
+            root = normalise(repo.main_folder if repo else cwd)
+            key = folded(root)
+            self.places[cwd] = Place(key, normalise(repo.checkout_top if repo else cwd))
+            if key not in self.projects:
+                self.projects[key] = Project(root, repo.main_folder if repo else None,
+                                             commit_note(lookup, cwd))
+        return self.places[cwd]
 
     def key(self, cwd):
-        if cwd not in self.keys:
-            repo = find_repo(cwd)
-            root = normalise(repo.root if repo else cwd)
-            key = folded(root)
-            self.keys[cwd], self.tops[cwd] = key, normalise(repo.top if repo else cwd)
-            self.spelling.setdefault(key, root)
-            self.repos.setdefault(key, repo.root if repo else None)
-            if repo is None and not os.path.isdir(cwd):
-                self.gone.add(key)
-        return self.keys[cwd]
+        return self.place(cwd).key
 
     def relative(self, path, cwd):
         """A file path relative to cwd's checkout, else to its project; None if outside both."""
-        path = normalise(path)
-        for base in (self.tops[cwd], self.spelling[self.key(cwd)]):
+        place, path = self.place(cwd), normalise(path)
+        for base in (place.top, self.projects[place.key].spelling):
             if is_inside(folded(path), folded(base)) and folded(path) != folded(base):
                 return path[len(base.rstrip("/")) + 1:]
         return None
+
+    def commits(self, key, emails, day):
+        project = self.projects[key]
+        if project.commit_note:
+            return CommitLookup([], project.commit_note)
+        return my_commits(project.main_folder, emails, day.start, day.end)
 
     def names(self, keys):
         """Display names for project keys: the alias, else the folder name. Folder names
@@ -135,18 +166,28 @@ class Projects:
         names, depth = {}, 1
         pending = list(keys)
         while pending:
-            tried = {k: self.aliases.get(k) or tail(self.spelling[k], depth) for k in pending}
+            tried = {k: self.aliases.get(k) or tail(self.projects[k].spelling, depth) for k in pending}
             counts = defaultdict(int)
             for name in tried.values():
                 counts[name.lower()] += 1
             pending = []
             for k, name in tried.items():
-                if counts[name.lower()] == 1 or k in self.aliases or name == self.spelling[k]:
+                if counts[name.lower()] == 1 or k in self.aliases or name == self.projects[k].spelling:
                     names[k] = name
                 else:
                     pending.append(k)
             depth += 1
         return names
+
+
+def commit_note(lookup, cwd):
+    if lookup.repo:
+        return ""
+    if lookup.problem:
+        return lookup.problem
+    if not os.path.isdir(cwd):
+        return "the folder no longer exists"
+    return "not a git repo"
 
 
 def tail(path, parts):
@@ -237,11 +278,12 @@ class Day:
     def contains(self, record):
         return self.start <= record.time < self.end
 
-    def local_time(self, record):
-        return record.time.astimezone(self.tz)
+    def clock(self, time):
+        """A UTC time as HH:MM in this day's timezone."""
+        return time.astimezone(self.tz).strftime("%H:%M")
 
     def local_date(self, record):
-        return self.local_time(record).date().isoformat()
+        return record.time.astimezone(self.tz).date().isoformat()
 
 
 @dataclass
@@ -257,11 +299,9 @@ class ProjectDay:
     bullets: list = field(default_factory=list)
     branches: set = field(default_factory=set)
     files: dict = field(default_factory=dict)  # used as an ordered set
-    links: dict = field(default_factory=dict)  # used as an ordered set
-    commits: list = field(default_factory=list)
-    commit_note: str = ""  # why commits weren't looked up, if they weren't
+    commits: CommitLookup = None  # None when no emails were given
 
-    def add(self, todays, projects):
+    def add_records(self, todays, projects):
         for record in todays:
             if record.branch:
                 self.branches.add(record.branch)
@@ -269,47 +309,45 @@ class ProjectDay:
                 relative = projects.relative(path, record.cwd)
                 if relative:
                     self.files[relative] = None
-            for link in LINK.findall(record.text):
-                self.links[link] = None
 
 
-def build_digest(day, tz_name, include, sink, aliases, projects_dir, emails=""):
-    """The digest for `day` (a date, or None for today) as Markdown; "" for a day with no work.
+@dataclass(frozen=True)
+class Options:
+    """What the digest reads, and how it reads it."""
 
-    `emails` (comma-separated) are my git author emails; without them no commits are listed.
-    """
-    day = Day.of(day or today(tz_name), tz_name)
-    scope = Scope(include, sink)
-    projects = Projects(parse_aliases(aliases))
-    if not Path(projects_dir).is_dir():
-        raise UsageError(f"no Claude Code projects folder at {projects_dir}")
+    include: str  # comma-separated folder globs
+    sink: str
+    tz: str = "local"
+    aliases: str = "none"
+    projects_dir: str = ""
+    emails: str = ""  # my git author emails, comma-separated; none means no commits
 
-    found = defaultdict(ProjectDay)  # project key -> ProjectDay
-    for turn in work_turns(build_turns(read_records(projects_dir, modified_since=day.start))):
+    @classmethod
+    def from_args(cls, args, sink=None):
+        return cls(args.include, sink or args.sink, args.tz, args.aliases, args.projects_dir, args.emails)
+
+
+def build_digest(day, options):
+    """The digest for `day` (a date, or None for today) as Markdown; "" for a day with no work."""
+    day = Day.of(day or today(options.tz), options.tz)
+    scope = Scope(options.include, options.sink)
+    projects = Projects(parse_aliases(options.aliases))
+    if not Path(options.projects_dir).is_dir():
+        raise UsageError(f"no Claude Code projects folder at {options.projects_dir}")
+
+    by_project = defaultdict(ProjectDay)  # project key -> ProjectDay
+    for turn in work_turns(build_turns(read_records(options.projects_dir, modified_since=day.start))):
         for key, records in records_by_project(turn, projects, scope).items():
             todays = [r for r in records if day.contains(r)]
             if todays:
-                found[key].bullets.append(render_turn(turn, todays, day))
-                found[key].add(todays, projects)
+                by_project[key].bullets.append(render_turn(turn, todays, day))
+                by_project[key].add_records(todays, projects)
 
-    my_emails = [e.strip() for e in emails.split(",") if e.strip()]
-    if my_emails:
-        for key, project in found.items():
-            add_commits(project, key, projects, my_emails, day)
-    return render(day, projects.names(found), found)
-
-
-def add_commits(project, key, projects, emails, day):
-    if key in projects.gone:
-        project.commit_note = "skipped, the folder no longer exists"
-    elif projects.repos[key] is None:
-        project.commit_note = "skipped, not a git repo"
-    else:
-        commits = my_commits(projects.repos[key], emails, day.start, day.end)
-        if commits is None:
-            project.commit_note = "skipped, git couldn't read the repo"
-        else:
-            project.commits = commits
+    emails = [e.strip() for e in options.emails.split(",") if e.strip()]
+    if emails:
+        for key, project in by_project.items():
+            project.commits = projects.commits(key, emails, day)
+    return render(day, projects.names(by_project), by_project)
 
 
 def records_by_project(turn, projects, scope):
@@ -322,14 +360,29 @@ def records_by_project(turn, projects, scope):
 
 def render_turn(turn, todays, day):
     """A turn's bullet for one project on one day; `todays` are that project's records that day."""
-    heading = f"- {day.local_time(todays[0]).strftime('%H:%M')}"
+    heading = f"- {day.clock(todays[0].time)}"
     if turn.prompt is not None and not day.contains(turn.prompt):
         heading += f", continuing a prompt from {day.local_date(turn.prompt)}"
+    branches = sorted({r.branch for r in todays if r.branch})
+    if branches:
+        heading += f", on {', '.join(branches)}"
     lines = [heading]
     if turn.prompt is not None:
         lines.append(f"  - Prompt: {shorten(turn.prompt.text, PROMPT_LIMIT)}")
     lines.append(f"  - Reply: {reply_for(turn, day)}")
+    links = turn_links(turn)
+    if links:
+        lines.append(f"  - Links: {', '.join(links)}")
     return Bullet(todays[0].time, lines)
+
+
+def turn_links(turn):
+    """PR and issue links in the turn's prompt and anything Claude wrote in it, once each."""
+    links = {}
+    for record in turn.records:
+        for link in LINK.findall(record.text):
+            links[link] = None
+    return list(links)
 
 
 def reply_for(turn, day):
@@ -356,12 +409,12 @@ def shorten(text, limit):
     return cut.rstrip() + " …"
 
 
-def render(day, names, found):
-    if not found:
+def render(day, names, by_project):
+    if not by_project:
         return ""
     out = [f"# Work digest for {day.date.isoformat()} ({day.tz_name})"]
-    for key in sorted(found, key=lambda k: names[k].lower()):
-        project = found[key]
+    for key in sorted(by_project, key=lambda k: names[k].lower()):
+        project = by_project[key]
         out += ["", f"## {names[key]}", ""]
         header = project_header(project, day)
         if header:
@@ -375,18 +428,17 @@ def project_header(project, day):
     lines = []
     if project.branches:
         lines.append(f"Branches: {', '.join(sorted(project.branches))}")
-    if project.commit_note:
-        lines.append(f"Commits: {project.commit_note}")
-    elif project.commits:
+    found = project.commits
+    if found and found.problem:
+        lines.append(f"Commits: skipped, {found.problem}")
+    elif found and found.commits:
         lines.append("Commits:")
-        lines += [f"- {c.time.astimezone(day.tz).strftime('%H:%M')} {shorten(c.subject, COMMIT_LIMIT)} "
-                  f"({c.short_hash})" for c in project.commits]
+        lines += [f"- {day.clock(c.time)} {shorten(c.subject, COMMIT_LIMIT)} ({c.short_hash}, {c.branch})"
+                  for c in found.commits]
     if project.files:
         files = list(project.files)
         more = f" and {len(files) - FILES_LIMIT} more" if len(files) > FILES_LIMIT else ""
         lines.append(f"Files: {', '.join(files[:FILES_LIMIT])}{more}")
-    if project.links:
-        lines.append(f"Links: {', '.join(project.links)}")
     return lines
 
 
@@ -410,6 +462,7 @@ def add_source_args(parser):
     parser.add_argument("--include", required=True, help="comma-separated globs of work folders")
     parser.add_argument("--tz", default="local", help="IANA timezone, or 'local'")
     parser.add_argument("--aliases", default="none", help="'path=Name; path=Name', or 'none'")
+    parser.add_argument("--emails", default="", help="my git author emails, comma-separated")
     parser.add_argument("--projects-dir", default=default_projects_dir(),
                         help="Claude Code's projects folder (default: ~/.claude/projects)")
 
@@ -422,12 +475,10 @@ def main(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--date", type=iso_date, help="day to digest, YYYY-MM-DD (default: today)")
     parser.add_argument("--sink", required=True, help="the sink repo; sessions inside it are skipped")
-    parser.add_argument("--emails", default="", help="my git author emails, comma-separated")
     add_source_args(parser)
     args = parser.parse_args(argv)
     try:
-        sys.stdout.write(build_digest(args.date, args.tz, args.include, args.sink, args.aliases,
-                                      args.projects_dir, args.emails))
+        sys.stdout.write(build_digest(args.date, Options.from_args(args)))
         return ExitCode.OK
     except UsageError as e:
         print(f"worklog-digest: {e}", file=sys.stderr)

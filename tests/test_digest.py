@@ -48,10 +48,10 @@ class FixtureDigestTest(unittest.TestCase):
             "Branches: feat/greeting\n"
             "Files: greet.py\n"
             "\n"
-            "- 00:00, continuing a prompt from 2026-12-15\n"
+            "- 00:00, continuing a prompt from 2026-12-15, on feat/greeting\n"
             f"  - Prompt: {PROMPT}\n"
             f"  - Reply: {REPLY}\n"
-            "- 10:09\n"
+            "- 10:09, on feat/greeting\n"
             f"  - Prompt: {PROMPT}\n"
             f"  - Reply: {REPLY}\n",
         )
@@ -68,7 +68,7 @@ class FixtureDigestTest(unittest.TestCase):
             "Branches: feat/greeting\n"
             "Files: greet.py\n"
             "\n"
-            "- 23:59\n"
+            "- 23:59, on feat/greeting\n"
             f"  - Prompt: {PROMPT}\n"
             "  - Reply: (continues on 2026-12-16)\n",
         )
@@ -76,8 +76,8 @@ class FixtureDigestTest(unittest.TestCase):
     def test_timezone_moves_both_turns_onto_the_local_day(self):
         result = run_digest("--date", "2026-12-16", tz="Asia/Kolkata")
 
-        self.assertIn("- 05:29\n", result.stdout)
-        self.assertIn("- 15:39\n", result.stdout)
+        self.assertIn("- 05:29, on feat/greeting\n", result.stdout)
+        self.assertIn("- 15:39, on feat/greeting\n", result.stdout)
         self.assertNotIn("continuing", result.stdout)
 
     def test_folders_outside_include_are_left_out(self):
@@ -172,8 +172,8 @@ class SyntheticDigestTest(unittest.TestCase):
 
         out = self.digest().stdout
 
-        self.assertIn("## api\n\nBranches: main\n\n- 09:02\n  - Prompt: Update the client and the server\n  - Reply: Server done too.\n", out)
-        self.assertIn("## web\n\nBranches: main\n\n- 09:00\n  - Prompt: Update the client and the server\n  - Reply: Server done too.\n", out)
+        self.assertIn("## api\n\nBranches: main\n\n- 09:02, on main\n  - Prompt: Update the client and the server\n  - Reply: Server done too.\n", out)
+        self.assertIn("## web\n\nBranches: main\n\n- 09:00, on main\n  - Prompt: Update the client and the server\n  - Reply: Server done too.\n", out)
 
     def test_mid_turn_text_before_midnight_is_not_the_reply(self):
         web = self.repo("web")
@@ -188,7 +188,7 @@ class SyntheticDigestTest(unittest.TestCase):
                             sink="/nowhere").stdout
 
         self.assertIn("  - Prompt: Find the bug\n  - Reply: (continues on 2026-12-16)\n", first)
-        self.assertIn("continuing a prompt from 2026-12-15\n  - Prompt: Find the bug\n"
+        self.assertIn("continuing a prompt from 2026-12-15, on main\n  - Prompt: Find the bug\n"
                       "  - Reply: Found it: an off-by-one.\n", second)
 
     def test_a_later_day_with_only_tool_calls_points_back_to_the_reply(self):
@@ -355,6 +355,47 @@ class SyntheticDigestTest(unittest.TestCase):
         self.assertIn("## api\n", out)
         self.assertIn("Files: feature.py\n", out)
 
+    def test_files_are_found_through_a_symlinked_folder_and_dot_dots(self):
+        real = self.repo("real")
+        link = self.tmp / "work" / "link"
+        link.symlink_to(real)
+        self.session(
+            entry("user", "Work through the link", str(link), "2026-12-15T09:00:00Z"),
+            edit(f"{link}/app.py", str(link), "2026-12-15T09:01:00Z"),
+            edit(f"{link}/src/../lib.py", str(link), "2026-12-15T09:02:00Z", text="Done."),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("Files: app.py, lib.py\n", out)
+
+    def test_files_in_a_removed_claude_worktree_are_relative_to_it(self):
+        api = self.repo("api")
+        worktree = api / ".claude" / "worktrees" / "feat"
+        git(api, "worktree", "add", "-q", "-b", "feat", str(worktree))
+        git(api, "worktree", "remove", str(worktree))
+        self.session(
+            entry("user", "Work in a worktree", str(worktree), "2026-12-15T09:00:00Z"),
+            edit(f"{worktree}/src/a.py", str(worktree), "2026-12-15T09:01:00Z", text="Done."),
+        )
+
+        out = self.digest().stdout
+
+        self.assertIn("## api\n", out)
+        self.assertIn("Files: src/a.py\n", out)
+
+    def test_a_session_inside_dot_git_counts_as_its_repo(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "Fix the hook", str(web / ".git" / "hooks"), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web / ".git" / "hooks"), "2026-12-15T09:01:00Z"),
+        )
+
+        out = self.digest("--emails", "me@example.com").stdout
+
+        self.assertIn("## web\n", out)
+        self.assertNotIn("not a git repo", out)
+
     def test_long_file_lists_are_cut(self):
         web = self.repo("web")
         self.session(
@@ -367,22 +408,39 @@ class SyntheticDigestTest(unittest.TestCase):
         self.assertIn("f19.py and 5 more\n", out)
         self.assertNotIn("f20.py", out)
 
-    def test_pr_and_issue_links_from_prompts_and_replies_are_listed_once(self):
+    def test_pr_and_issue_links_are_listed_once_on_their_turn(self):
         web = self.repo("web")
         self.session(
             entry("user", "Review https://gitlab.com/acme/web/-/merge_requests/7 please", str(web),
                   "2026-12-15T09:00:00Z"),
             entry("assistant", "Opened https://github.com/acme/web/pull/12 (fixes "
-                  "https://github.com/acme/web/issues/3). See https://github.com/acme/web/pull/12.",
+                  "https://github.com/acme/web/issues/3). See https://github.com/acme/web/pull/12/files.",
                   str(web), "2026-12-15T09:01:00Z"),
-            entry("assistant", "Docs at https://example.com/guide are unrelated.", str(web), "2026-12-15T09:02:00Z"),
+            entry("user", "Next: PROJ-9", str(web), "2026-12-15T10:00:00Z"),
+            entry("assistant", "Done, see https://acme.atlassian.net/browse/PROJ-9 and "
+                  "https://linear.app/acme/issue/WEB-4/fix-it.", str(web), "2026-12-15T10:01:00Z"),
         )
 
         out = self.digest().stdout
 
-        self.assertIn("Links: https://gitlab.com/acme/web/-/merge_requests/7, "
-                      "https://github.com/acme/web/pull/12, https://github.com/acme/web/issues/3\n", out)
-        self.assertNotIn("Links: https://example.com", out)
+        self.assertIn("  - Prompt: Review https://gitlab.com/acme/web/-/merge_requests/7 please\n"
+                      "  - Reply: Opened https://github.com/acme/web/pull/12 (fixes https://github.com/acme/web/issues/3)."
+                      " See https://github.com/acme/web/pull/12/files.\n"
+                      "  - Links: https://gitlab.com/acme/web/-/merge_requests/7, https://github.com/acme/web/pull/12,"
+                      " https://github.com/acme/web/issues/3\n", out)
+        self.assertIn("  - Links: https://acme.atlassian.net/browse/PROJ-9, https://linear.app/acme/issue/WEB-4\n", out)
+
+    def test_urls_that_only_look_like_issues_are_not_links(self):
+        web = self.repo("web")
+        self.session(
+            entry("user", "Build the issues API", str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "It serves http://localhost:3000/api/issues/5 and mirrors "
+                  "https://api.github.com/repos/o/r/issues/12; docs at "
+                  "https://github.com/acme/web/blob/main/docs/issues/12 and https://example.com/blog/issue/42.",
+                  str(web), "2026-12-15T09:01:00Z"),
+        )
+
+        self.assertNotIn("Links:", self.digest().stdout)
 
     def test_my_commits_that_day_are_listed_from_every_branch(self):
         web = self.repo("web")
@@ -399,9 +457,57 @@ class SyntheticDigestTest(unittest.TestCase):
 
         out = self.digest("--emails", "me@example.com, me.work@example.com").stdout
 
-        self.assertIn(f"Commits:\n- 10:15 Add login form ({mine})\n- 18:30 Fix typo by hand ({by_hand})\n", out)
+        self.assertIn(f"Commits:\n- 10:15 Add login form ({mine}, main)\n"
+                      f"- 18:30 Fix typo by hand ({by_hand}, feature)\n", out)
         self.assertNotIn("Someone else", out)
         self.assertNotIn("Yesterday", out)
+
+    def test_stash_notes_and_old_copies_of_amended_commits_are_not_commits(self):
+        web = self.repo("web")
+        old = make_commit(web, "Add login form", "me@example.com", "2026-12-15T10:15:00+00:00")
+        git(web, "update-ref", "refs/remotes/origin/main", "HEAD")  # pushed, then amended below
+        env = {**os.environ, **GIT_ENV, "GIT_AUTHOR_EMAIL": "me@example.com",
+               "GIT_AUTHOR_DATE": "2026-12-15T10:15:00+00:00", "GIT_COMMITTER_DATE": "2026-12-15T11:00:00+00:00"}
+        subprocess.run(["git", "commit", "-q", "--amend", "--allow-empty", "-m", "Add login form"], cwd=web,
+                       env=env, check=True)
+        (web / "wip.txt").write_text("wip\n")
+        git(web, "add", "wip.txt")
+        subprocess.run(["git", "stash", "-q"], cwd=web, check=True,
+                       env={**env, "GIT_COMMITTER_EMAIL": "me@example.com", "GIT_COMMITTER_DATE": "2026-12-15T12:00:00+00:00",
+                            "GIT_AUTHOR_DATE": "2026-12-15T12:00:00+00:00"})
+        subprocess.run(["git", "notes", "add", "-m", "a note", "HEAD"], cwd=web, check=True, env=env)
+        self.session(
+            entry("user", "Build the login form", str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web), "2026-12-15T09:01:00Z"),
+        )
+
+        out = self.digest("--emails", "me@example.com").stdout
+
+        commits = out.split("Commits:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(commits.count("\n- "), 0, commits)  # exactly one commit line
+        self.assertTrue(commits.startswith("- 10:15 Add login form ("), commits)
+        self.assertNotIn(old, commits)
+
+    def test_odd_commits_are_skipped_or_read_without_breaking_the_digest(self):
+        web = self.repo("web")
+        make_commit(web, "Split \x1f by a separator", "me@example.com", "2026-12-15T10:00:00+00:00")
+        tree = git(web, "rev-parse", "HEAD^{tree}").strip()
+        parent = git(web, "rev-parse", "HEAD").strip()
+        raw = (f"tree {tree}\nparent {parent}\n"
+               "author Me <me@example.com> 1765793700 +2500\ncommitter Me <me@example.com> 1765793700 +2500\n\nBad zone\n")
+        bad = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--literally", "--stdin"], cwd=web,
+                             input=raw, capture_output=True, text=True, check=True).stdout.strip()
+        git(web, "update-ref", "refs/heads/odd", bad)
+        self.session(
+            entry("user", "Work", str(web), "2026-12-15T09:00:00Z"),
+            entry("assistant", "Done.", str(web), "2026-12-15T09:01:00Z"),
+        )
+
+        result = self.digest("--emails", "me@example.com")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("- 10:00 Split by a separator (", result.stdout)  # \x1f reads as a space
+        self.assertNotIn("Bad zone", result.stdout)
 
     def test_commit_times_follow_the_timezone(self):
         web = self.repo("web")

@@ -66,8 +66,7 @@ def context(args):
     committed_log = committed_text(sink, daily_rel)
     inbox_file = sink / inbox_path(day)
     inbox = inbox_file.read_text(encoding="utf-8").strip() if inbox_file.exists() else ""
-    digest_text = digest.build_digest(day, args.tz, args.include, str(sink), args.aliases,
-                                      args.projects_dir, args.emails).strip()
+    digest_text = digest.build_digest(day, digest.Options.from_args(args, sink=str(sink))).strip()
 
     if committed_log is not None:
         status = Status.ALREADY_LOGGED
@@ -164,7 +163,6 @@ def main(argv):
     ctx = sub.add_parser("context", help="print the day's status, inbox and digest")
     ctx.add_argument("--sink", required=True, help="path to the sink git repo")
     ctx.add_argument("--date", help="YYYY-MM-DD (default: today)")
-    ctx.add_argument("--emails", default="", help="my git author emails, comma-separated")
     digest.add_source_args(ctx)
     ctx.set_defaults(run=cmd_context)
 

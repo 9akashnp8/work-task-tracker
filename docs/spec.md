@@ -128,16 +128,16 @@ It prints a Markdown digest to stdout, one section per project and one bullet pe
 
 Branches: feat/greeting
 Commits:
-- 10:12 Add greet helper (a1b2c3d)
+- 10:12 Add greet helper (a1b2c3d, feat/greeting)
 Files: greet.py
-Links: https://github.com/acme/demo-api/pull/12
 
-- 00:00, continuing a prompt from 2026-12-15
+- 00:00, continuing a prompt from 2026-12-15, on feat/greeting
   - Prompt: Create greet.py with a function greet(name) ...
   - Reply: I created `greet.py` ...
-- 10:09
+- 10:09, on feat/greeting
   - Prompt: ...
   - Reply: ...
+  - Links: https://github.com/acme/demo-api/pull/12
 ```
 
 How turns are built:
@@ -153,14 +153,15 @@ How turns are built:
 - `--include` globs work like `fnmatch`: `*` also crosses folders, and `dir/**` matches `dir` too. Windows paths (`C:\...`) are compared without regard to case or slash direction, in globs, `--sink`, `--aliases` and project names alike.
 - `--aliases` pairs are split at `;`, and each pair at its last `=`, so a path may contain `=` but not `;`.
 - `Branches:` lists the branches seen that day. A detached HEAD isn't a branch and is left out.
-- Git is called once per distinct folder, with a 10-second limit. Without git, or for a folder git can't read, the folder's own name is the project name.
+- Git is asked about each distinct folder once (`git rev-parse`, 10-second limit), and `git log` runs once per project (30-second limit). Without git, or for a folder git can't read, the folder's own name is the project name.
+- A turn's heading names the branches its lines were on that day: `- 10:09, on feat/greeting`.
 
 Known limits:
 
 - A removed worktree that lived outside its repo (say `~/work/api-feature`) can't be traced back to the repo, so it shows under its own folder name.
 - A deleted folder is looked up from its nearest existing parent. If that parent is inside some other repo (a dotfiles repo in `~`, say), the work lands under that repo.
 
-Modules: `sessions.py` reads transcripts into records, `digest.py` builds turns and prints them, `clock.py` holds dates and timezones, `errors.py` the exit codes.
+Modules: `sessions.py` reads transcripts into records, `digest.py` builds turns and prints them, `repo.py` asks git which repo a folder is in and for my commits, `clock.py` holds dates and timezones, `errors.py` the exit codes.
 
 ### Reading sessions: the raw transcript files
 
@@ -201,12 +202,12 @@ For each project, for the given date:
 
 - My prompts, truncated to about 500 characters. Tool results are not prompts.
 - Claude's final reply per turn, meaning the last assistant text before the next prompt, truncated to about 800 characters.
-- Files edited by the `Edit`, `MultiEdit`, `Write` and `NotebookEdit` tools, relative to the repo root and deduplicated. A file edited in a worktree is relative to that worktree. Files outside the project (`/etc/hosts`, a plan in `~/.claude`) are left out, and the list stops at 20 with "and N more". Files changed through Bash (`sed`, a script) aren't listed; commits cover them.
+- Files edited by the `Edit`, `MultiEdit`, `Write` and `NotebookEdit` tools, relative to the repo root and deduplicated. A file edited in a worktree is relative to that worktree, even after a worktree under `.claude/worktrees/` is removed. Paths are matched by the cwd's own spelling, so a folder reached through a symlink, or a Windows short name, still works. Files outside the project (`/etc/hosts`, a plan in `~/.claude`) are left out, and the list stops at 20 with "and N more". Files changed through Bash (`sed`, a script) aren't listed; commits cover them.
 - Branch names seen that day.
-- PR, merge request and issue URLs (GitHub, GitLab, Bitbucket, Jira, Linear) that appear in replies, or in my prompts, since a PR I paste for review is work too. Each appears once.
-- Commits by my author emails in that repo that day, from `git log --all --no-merges`. This picks up commits I made by hand too, on any branch. Emails match without regard to case, and the day is judged by the author date in `--tz`. A project that isn't a git repo, or whose folder is gone, gets a `Commits: skipped, ...` note instead.
+- PR, merge request and issue URLs (GitHub, Gitea, GitLab, Bitbucket, Jira, Linear) that appear in replies, or in my prompts, since a PR I paste for review is work too. They go on the turn they appear in, as `  - Links:`, once each. A URL counts only when its path has the shape of a PR or issue (`owner/repo/pull/12`, `group/project/-/merge_requests/7`, `browse/PROJ-9`), so `localhost:3000/api/issues/5` or `/blob/main/docs/issues/12` doesn't. Links Claude only cited, like an upstream bug, still appear; the daily-log skill leaves them out of the log.
+- Commits by my author emails in that repo that day, from `git log --branches --remotes HEAD --no-merges`, each as `HH:MM subject (hash, branch)`. This picks up commits I made by hand too, on any branch. Stash and notes refs aren't read. A commit amended or rebased after a push leaves an old copy on the remote branch with the same author date and subject, and counts once. Emails match without regard to case, and the day is judged by the author date in `--tz`. A commit git can't date (a broken timezone) is skipped. A project that isn't a git repo, whose folder is gone, or where git fails or times out gets a `Commits: skipped, <why>` note instead.
 
-The header lines come in this order: `Branches:`, `Commits:`, `Files:`, `Links:`. Each is left out when empty.
+A project's header lines come in this order: `Branches:`, `Commits:`, `Files:`. Each is left out when empty.
 
 The digest skips:
 
@@ -218,7 +219,7 @@ The digest skips:
 Known gaps:
 
 - Git commits get collected only for repos that had a Claude session that day. A day of hand-only commits in a repo with no session won't appear. Fine for v1.
-- `git log --since` stops at the first commit dated before the day, assuming history is in date order. A commit whose committer date is faked, or wrong from a skewed clock, can hide my commits made just before it.
+- `git log --since` stops at the first commit dated before the cutoff, assuming history is in date order. The cutoff is a day before the day being logged, which covers small clock skew, but a commit whose committer date is badly wrong can still hide my commits made just before it. Reading the whole history instead is slow on big repos.
 
 ## `/worklog:daily-log [date]`
 
@@ -237,7 +238,7 @@ If I never approve, nothing gets committed. The next run for that date overwrite
 ### `worklog-daily`
 
 ```
-worklog-daily context --sink PATH --include GLOBS [--tz TZ] [--aliases ALIASES] [--date D] [--projects-dir DIR]
+worklog-daily context --sink PATH --include GLOBS [--emails EMAILS] [--tz TZ] [--aliases ALIASES] [--date D] [--projects-dir DIR]
 worklog-daily commit --sink PATH --date D
 ```
 
